@@ -22,7 +22,7 @@ use super::{
     output::metadata_payload,
     plan::lossless_gate_applies,
     quality_floor,
-    score::write_metric_png,
+    score::write_metric_tile_pngs,
     source::external_tools_accept_input,
     stages::SearchContext,
     wait_stop_reason, work,
@@ -37,7 +37,7 @@ use crate::{
     },
     memory,
     report::{ImageOutcome, ImageReport, ImageStageTimings},
-    scoring::{FULL_SIZE_METRIC_PIXELS, GpuPreparedOriginal, OriginalImage},
+    scoring::{GpuPreparedOriginal, OriginalImage},
 };
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
@@ -92,7 +92,7 @@ struct Workspace {
     raw_jpeg_source: Option<PathBuf>,
     is_photo: bool,
     cache_source_hash: Option<String>,
-    external_metric_original: Option<PathBuf>,
+    external_metric_original: Option<Vec<PathBuf>>,
 }
 
 /// The file the encoders read: the normalized copy when there is one.
@@ -812,28 +812,27 @@ impl Optimizer {
         );
         let external_metric_prepare_start = Instant::now();
         let external_metric_original = if self.use_ssimulacra2 && !self.ssimulacra2_in_process {
+            let tiles = original.metric_tiles();
             match &normalized_path {
                 // Images this size are scored as they are, so a normalized PNG
                 // without metadata already holds the metric original.
-                Some(path)
-                    if metadata_payload.is_empty()
-                        && original.width() as u64 * original.height() as u64
-                            <= FULL_SIZE_METRIC_PIXELS =>
-                {
-                    Some(path.clone())
+                Some(path) if metadata_payload.is_empty() && tiles.len() == 1 => {
+                    Some(vec![path.clone()])
                 }
-                _ => {
-                    let path = candidate_dir.path().join("external-metric-original.png");
-                    match write_metric_png(original, &path) {
-                        Ok(()) => Some(path),
-                        Err(error) => {
-                            report.errors.push(format!(
-                                "preparing external metric original failed: {error:#}"
-                            ));
-                            return None;
-                        }
+                _ => match write_metric_tile_pngs(
+                    original,
+                    tiles,
+                    candidate_dir.path(),
+                    "external-metric-original",
+                ) {
+                    Ok(paths) => Some(paths),
+                    Err(error) => {
+                        report.errors.push(format!(
+                            "preparing external metric original failed: {error:#}"
+                        ));
+                        return None;
                     }
-                }
+                },
             }
         } else {
             None

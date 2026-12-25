@@ -15,12 +15,17 @@ mod ssim2_gpu;
 mod ssim2_shaders;
 #[cfg(test)]
 mod tests;
+mod tiles;
 
 pub(crate) use cpu::box_downsample;
 pub use cpu::{CpuRayonBackend, OriginalImage};
 pub use dimensions::FULL_SIZE_METRIC_PIXELS;
 pub(crate) use dimensions::bounded_metric_dimensions;
 pub use ssim2_gpu::{GpuSsim2Reference, pack_ssim2_rgba};
+pub use tiles::{
+    METRIC_TILE_GRID, METRIC_TILE_SIDE, MetricTileRect, aggregate_tile_scores, extract_tile_image,
+    extract_tile_rgba_image, extract_tiles_rgba_into, select_metric_tiles,
+};
 
 pub struct GpuWgpuBackend {
     device: wgpu::Device,
@@ -121,6 +126,17 @@ impl GpuPassTimer {
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
         }
+    }
+
+    fn writes_range(&self, begin: bool, end: bool) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        if !begin && !end {
+            return None;
+        }
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: begin.then_some(0),
+            end_of_pass_write_index: end.then_some(1),
+        })
     }
 
     /// Record after the timed pass, in the same encoder.

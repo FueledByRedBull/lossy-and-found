@@ -308,12 +308,15 @@ An image with a side under 8 px cannot be scored by `ssimulacra2`. It is scored
 with the built-in score and that score's floor, and the report says so in a
 warning.
 
-Images above 16 megapixels are scored by SSIMULACRA2 on a 3 x 3 mosaic of
-full-resolution 1024 px samples taken from a regular grid, because a reduced copy
-hides damage that is visible at full size. A small busy region between the
-samples can still be missed. The built-in score uses a 2048 px reduction above 16
-megapixels; every backend reduces with the same area-average filter, so CPU and
-GPU scores agree to within 0.01.
+Images above 16 megapixels are scored by SSIMULACRA2 on up to nine independent
+full-resolution 1024 px tiles (one per cell of a 3 x 3 spatial grid, placed at
+the highest-detail window inside each cell) and combined using a 50/50 blend of
+mean error and fourth-power error norm across tiles. Scoring tiles
+independently prevents multi-scale pyramid and Gaussian blur bleeding across
+artificial tile seams while keeping both smooth and detailed areas represented.
+The built-in score uses a 2048 px reduction above 16 megapixels; every backend
+reduces with the same area-average filter, so CPU and GPU scores agree to
+within 0.01.
 
 Transparent images must pass two more checks whatever the main score says. The
 alpha channel as a whole is compared, and a local check looks only at the 16 px
@@ -321,9 +324,12 @@ tiles where the original's alpha varies and takes the worst one: the original
 colour is drawn with the original alpha and with the candidate's alpha over
 white, black and both phases of a checkerboard, and the difference is scored. A
 thin halo or fringe changes too few pixels to move a whole-image score, but it
-fails this check. The result is reported per candidate as `alpha_edge`. The
-built-in score ignores the colour stored under fully transparent pixels (scoring
-version `score-v10`); that colour still reaches the encoders unchanged.
+fails this check. Above 16 megapixels, both alpha checks run independently over
+the same sampled tiles and take the worst tile score so large transparent images
+stay within memory limits. The result is reported per candidate as
+`alpha_edge`. The built-in score ignores the colour stored under fully
+transparent pixels (scoring version `score-v11`); that colour still reaches the
+encoders unchanged.
 
 A candidate whose encoding, decoding or scoring failed (a tool error, a timeout,
 an unreadable output) has status `Failed` and gives no verdict on quality. If no

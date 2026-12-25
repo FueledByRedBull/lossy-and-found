@@ -19,7 +19,7 @@ use super::{
     evaluate::encode_failure,
     plan::{lossless_gate, stage_plan},
     predict::{Outcome, Step, Track, predicted_quality, readings},
-    score::{RemoveOnDrop, bounded_metric_image, write_metric_png},
+    score::{RemoveOnDrop, write_metric_png},
     search::{
         BracketEnd, Inversion, InversionKind, coarse_followup, held_back_to_run, inversions,
         log_gap, neighbour_probes, pchip_or_log_gap_crossing, quality_bracket,
@@ -31,13 +31,13 @@ use crate::{
     },
     config::{
         AlphaPolicy, CacheConfig, CliConfig, CodecSelection, MetadataPolicy, Preset, PrimaryMetric,
-        ReportFormat, TargetPolicy,
+        ReportFormat, SpeedPreset, TargetPolicy,
     },
     decision::{AcceptedCandidate, DecisionPolicy},
     image_probe::{ContentClass, ImageProbe},
     progress::{NoopProgress, ProgressObserver},
     report::{ImageOutcome, ImageReport},
-    scoring::{GpuWgpuBackend, gpu_or_skip},
+    scoring::{GpuWgpuBackend, extract_tile_image, gpu_or_skip, select_metric_tiles},
 };
 
 #[test]
@@ -1475,18 +1475,21 @@ fn large_images_are_scored_on_full_resolution_samples() {
     let large = DynamicImage::ImageRgb8(RgbImage::from_fn(5000, 4000, |x, y| {
         Rgb([(x % 256) as u8, (y % 256) as u8, 7])
     }));
-    let metric = bounded_metric_image(&large);
-    assert_eq!(metric.dimensions(), (3072, 3072));
-    assert!(!metric.color().has_alpha());
-    // The first tile is the centre of the top-left grid cell, unscaled.
-    let (x, y) = ((5000 / 3 - 1024) / 2, (4000 / 3 - 1024) / 2);
+    let tiles = select_metric_tiles(&large);
+    assert_eq!(tiles.len(), 9);
+    assert!(tiles.iter().all(|t| t.width == 1024 && t.height == 1024));
+    let tile0 = extract_tile_image(&large, tiles[0]);
+    assert_eq!(tile0.dimensions(), (1024, 1024));
+    assert!(!tile0.color().has_alpha());
     assert_eq!(
-        metric.to_rgb8().get_pixel(0, 0),
-        &Rgb([(x % 256) as u8, (y % 256) as u8, 7])
+        tile0.to_rgb8().get_pixel(0, 0),
+        &Rgb([(tiles[0].x % 256) as u8, (tiles[0].y % 256) as u8, 7])
     );
 
     let small = DynamicImage::ImageRgb8(RgbImage::new(64, 64));
-    assert_eq!(bounded_metric_image(&small).dimensions(), (64, 64));
+    let small_tiles = select_metric_tiles(&small);
+    assert_eq!(small_tiles.len(), 1);
+    assert_eq!((small_tiles[0].width, small_tiles[0].height), (64, 64));
 }
 
 fn fixture(name: &str) -> DynamicImage {
@@ -2600,6 +2603,79 @@ fn pchip_and_log_gap_stay_monotone_and_inside_bracket() {
     let noisy = vec![(60, 76.0), (65, 72.0), (70, 75.0), (88, 92.0)];
     let q_noisy = pchip_or_log_gap_crossing(&noisy, low, high, 80.0);
     assert!((70.0..=88.0).contains(&q_noisy), "{q_noisy}");
+
+    // Near-ceiling saturation (s_hi = 100.0): linear fallback avoids the
+    // ln(0.05) singularity pulling the crossing artificially down toward low.
+    let sat_lo = BracketEnd {
+        quality: 80,
+        score: Some(88.0),
+        size: None,
+    };
+    let sat_hi = BracketEnd {
+        quality: 96,
+        score: Some(100.0),
+        size: None,
+    };
+    let q_sat = pchip_or_log_gap_crossing(&[(80, 88.0), (96, 100.0)], sat_lo, sat_hi, 90.0);
+    // Linear crossing is 80 + (2 / 12) * 16 = 82.667; old log_gap gave ~80.53.
+    assert!(
+        (q_sat - (80.0 + 16.0 * (2.0 / 12.0))).abs() < 1e-3,
+        "saturated ceiling should interpolate linearly, got {q_sat}"
+    );
+}
+
+#[test]
+fn polish_competitiveness_factor_accounts_for_avif_10bit_and_jxl_effort_gains() {
+    let avif_bal_10 =
+        adaptive::polish_competitiveness_factor(Codec::Avif, SpeedPreset::Balanced, true);
+    let avif_exh_10 =
+        adaptive::polish_competitiveness_factor(Codec::Avif, SpeedPreset::Exhaustive, true);
+    let avif_8 = adaptive::polish_competitiveness_factor(Codec::Avif, SpeedPreset::Balanced, false);
+    let jxl_bal = adaptive::polish_competitiveness_factor(Codec::Jxl, SpeedPreset::Balanced, false);
+    let webp = adaptive::polish_competitiveness_factor(Codec::Webp, SpeedPreset::Balanced, false);
+    assert!(avif_exh_10 <= avif_bal_10);
+    assert!(avif_bal_10 < avif_8);
+    assert!(jxl_bal < webp);
+    assert!(avif_bal_10 <= 0.75 && jxl_bal <= 0.80);
+}
+
+#[test]
+fn large_alpha_image_scores_alpha_edges_on_independent_tiles() {
+    use image::{Rgba, RgbaImage};
+
+    // 4200 x 4000 (> 16 MP): place a sharp opaque-to-transparent edge inside
+    // the centre cell so tile 4 covers it, then fringe the candidate along that
+    // edge. Tile-bounded alpha scoring must catch it cleanly.
+    let mut orig = RgbaImage::from_pixel(4200, 4000, Rgba([40, 80, 120, 0]));
+    for y in 1600..2400_u32 {
+        for x in 1700..2500_u32 {
+            orig.put_pixel(x, y, Rgba([220, 180, 60, 255]));
+        }
+    }
+    let mut cand = orig.clone();
+    // Corrupt alpha & colour right along the boundary inside the centre tile.
+    for y in 1600..2400_u32 {
+        for x in 1700..1720_u32 {
+            cand.put_pixel(x, y, Rgba([10, 10, 10, 128]));
+        }
+    }
+    let original = OriginalImage::from(DynamicImage::ImageRgba8(orig));
+    let candidate = DynamicImage::ImageRgba8(cand);
+    assert!(original.is_tiled_metric());
+
+    let optimizer = Optimizer::new(CliConfig {
+        gpu: cpu_only(),
+        workers: 2,
+        ..CliConfig::default()
+    });
+    let (alpha_sim, alpha_edge) = optimizer
+        .score_alpha_metrics(&original, &candidate)
+        .unwrap();
+    assert!(alpha_sim < 100.0, "expected alpha diff, got {alpha_sim}");
+    assert!(
+        alpha_edge < 95.0,
+        "expected tiled alpha edge penalty, got {alpha_edge}"
+    );
 }
 
 #[test]

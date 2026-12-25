@@ -22,7 +22,7 @@ use smart_compress_metrics::MetricError;
 use wgpu::util::DeviceExt;
 
 use super::{
-    GpuPassTimer, GpuTimingBreakdown, GpuWgpuBackend,
+    GpuPassTimer, GpuTimingBreakdown, GpuWgpuBackend, aggregate_tile_scores,
     device::bind_entry,
     ssim2_shaders::{
         BLUR_HORIZ_4LANE_SHADER, BLUR_VERT_SHADER, DOWNSAMPLE_SHADER, LINEARIZE_SHADER,
@@ -541,13 +541,17 @@ struct ScaleMeta {
 }
 
 struct Ssim2Scratch {
-    upload_buf: wgpu::Buffer,
+    /// Holds all packed tiles when `num_tiles > 1` so a single host write feeds
+    /// every tile via on-GPU DMA into `tile_upload`. `None` for single-tile.
+    tiles_upload_buf: Option<wgpu::Buffer>,
+    tile_upload: wgpu::Buffer,
+    tile_bytes: u64,
     partials: wgpu::Buffer,
     readback: wgpu::Buffer,
     total_partials_bytes: u64,
     total_partials_f32: usize,
-    /// Pre-recorded candidate scoring passes across all stacks and scales.
-    steps: Vec<PassStep>,
+    /// Pre-recorded candidate scoring passes per tile (length = `num_tiles`).
+    tile_steps: Vec<Vec<PassStep>>,
     /// Keep transient GPU scratch buffers alive for cached bind groups.
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -584,14 +588,20 @@ impl Drop for Ssim2PackBuf<'_> {
     }
 }
 
-/// Resident GPU SSIMULACRA2 reference pyramid for a single source image.
+/// Resident GPU SSIMULACRA2 reference pyramid(s) for a single source image.
+///
+/// Holds 1 tile for `<= 16 MP` images or up to 9 independent tiles for `> 16 MP`
+/// images, sharing a single tile-sized scratch working set in VRAM so each tile
+/// is scored independently without cross-tile pyramid or blur seams.
 pub struct GpuSsim2Reference {
     width: u32,
     height: u32,
+    num_tiles: usize,
     has_alpha: bool,
-    scale_meta: Vec<Vec<ScaleMeta>>,
+    /// `[tile][stack][scale]` reduction metadata.
+    tile_scale_meta: Vec<Vec<Vec<ScaleMeta>>>,
     /// Kept alive for the cached bind groups in `scratch`.
-    _ref_stacks: Vec<Vec<RefScaleBuffers>>,
+    _ref_tiles: Vec<Vec<Vec<RefScaleBuffers>>>,
     scratch: Mutex<Ssim2Scratch>,
     /// Free-list of reusable RGBA8 staging buffers. Locked only to pop/push so
     /// parallel Rayon pixel packing never runs while holding `scratch` or
@@ -606,6 +616,10 @@ impl GpuSsim2Reference {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    pub fn num_tiles(&self) -> usize {
+        self.num_tiles
     }
 
     pub fn has_alpha(&self) -> bool {
@@ -826,9 +840,14 @@ fn pack_rgba8_into<'a>(image: &'a DynamicImage, pack_buf: &'a mut Vec<u8>) -> &'
     }
 }
 
-fn estimate_vram_bytes(scales: &[(u32, u32)], num_stacks: usize) -> (u64, u64) {
+fn estimate_vram_bytes(
+    scales: &[(u32, u32)],
+    num_stacks: usize,
+    num_tiles: usize,
+) -> (u64, u64, u64) {
     let (w0, h0) = scales[0];
     let npix0 = u64::from(w0) * u64::from(h0);
+    let tile_upload_bytes = npix0.saturating_mul(4);
     let plane3_0 = npix0.saturating_mul(3 * 4);
     let plane3_1 = scales
         .get(1)
@@ -837,14 +856,26 @@ fn estimate_vram_bytes(scales: &[(u32, u32)], num_stacks: usize) -> (u64, u64) {
         .iter()
         .map(|&(w, h)| u64::from(w) * u64::from(h) * 3 * 4 * 3)
         .sum();
-    let total_ref = ref_stack_bytes.saturating_mul(num_stacks as u64);
-    // Scratch: upload (4 B/px) + lin_a + lin_b + mu2 + sigma2_sq + sigma12 + tmp_a + tmp_b
-    let scratch_bytes = npix0
-        .saturating_mul(4)
+    let total_ref = ref_stack_bytes
+        .saturating_mul(num_stacks as u64)
+        .saturating_mul(num_tiles as u64);
+    let tiles_upload_bytes = if num_tiles > 1 {
+        tile_upload_bytes.saturating_mul(num_tiles as u64)
+    } else {
+        0
+    };
+    // Scratch: upload(s) + lin_a + lin_b + mu2 + sigma2_sq + sigma12 + tmp_a + tmp_b
+    let scratch_bytes = tile_upload_bytes
+        .saturating_add(tiles_upload_bytes)
         .saturating_add(plane3_0.saturating_mul(6))
         .saturating_add(plane3_1);
-    let largest_buffer = plane3_0;
-    (total_ref.saturating_add(scratch_bytes), largest_buffer)
+    let largest_storage_buffer = plane3_0;
+    let largest_buffer = plane3_0.max(tiles_upload_bytes).max(tile_upload_bytes);
+    (
+        total_ref.saturating_add(scratch_bytes),
+        largest_storage_buffer,
+        largest_buffer,
+    )
 }
 
 fn make_storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -963,9 +994,20 @@ fn dispatch_steps(
     steps: &[PassStep],
     timer: Option<&GpuPassTimer>,
 ) {
+    dispatch_steps_range(encoder, pipelines, steps, timer, true, true);
+}
+
+fn dispatch_steps_range(
+    encoder: &mut wgpu::CommandEncoder,
+    pipelines: &Ssim2GpuPipelines,
+    steps: &[PassStep],
+    timer: Option<&GpuPassTimer>,
+    begin_timer: bool,
+    end_timer: bool,
+) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("smart-compress-ssim2-pass"),
-        timestamp_writes: timer.map(GpuPassTimer::writes),
+        timestamp_writes: timer.and_then(|t| t.writes_range(begin_timer, end_timer)),
     });
     for step in steps {
         pass.set_pipeline(pipelines.pipeline(step.kind));
@@ -1070,27 +1112,48 @@ impl GpuWgpuBackend {
         height: u32,
         has_alpha: bool,
     ) -> anyhow::Result<GpuSsim2Reference> {
+        self.prepare_ssim2_tiles_rgba(rgba_bytes, width, height, 1, has_alpha)
+    }
+
+    /// Build `num_tiles` independent resident GPU SSIMULACRA2 reference pyramids
+    /// sharing one tile-sized scratch working set. `tiles_rgba` holds `num_tiles`
+    /// contiguous `tile_width x tile_height` RGBA8 buffers.
+    pub fn prepare_ssim2_tiles_rgba(
+        &self,
+        tiles_rgba: &[u8],
+        tile_width: u32,
+        tile_height: u32,
+        num_tiles: usize,
+        has_alpha: bool,
+    ) -> anyhow::Result<GpuSsim2Reference> {
+        anyhow::ensure!(num_tiles >= 1, "GPU SSIMULACRA2 requires at least 1 tile");
         anyhow::ensure!(
-            width >= 8 && height >= 8,
-            "GPU SSIMULACRA2 requires images at least 8x8 (got {width}x{height})"
+            tile_width >= 8 && tile_height >= 8,
+            "GPU SSIMULACRA2 requires images at least 8x8 (got {tile_width}x{tile_height})"
         );
-        let expected_bytes = u64::from(width) * u64::from(height) * 4;
+        let tile_bytes = u64::from(tile_width) * u64::from(tile_height) * 4;
+        let expected_bytes = tile_bytes
+            .checked_mul(num_tiles as u64)
+            .ok_or_else(|| anyhow::anyhow!("GPU SSIMULACRA2 tile buffer size overflow"))?;
         anyhow::ensure!(
-            rgba_bytes.len() as u64 == expected_bytes,
+            tiles_rgba.len() as u64 == expected_bytes,
             "GPU SSIMULACRA2 RGBA buffer length mismatch: expected {expected_bytes}, got {}",
-            rgba_bytes.len()
+            tiles_rgba.len()
         );
 
-        let scales = compute_scales(width, height);
+        let scales = compute_scales(tile_width, tile_height);
         let bgs: &[f32] = if has_alpha { &[0.1, 0.9] } else { &[0.5] };
-        let (total_vram, largest_buffer) = estimate_vram_bytes(&scales, bgs.len());
-        let binding_limit = self
-            .adapter_report
-            .max_buffer_size
-            .min(self.adapter_report.max_storage_buffer_binding_size);
+        let (total_vram, largest_storage, largest_buffer) =
+            estimate_vram_bytes(&scales, bgs.len(), num_tiles);
         anyhow::ensure!(
-            largest_buffer <= binding_limit,
-            "GPU SSIMULACRA2 buffer ({largest_buffer} bytes) exceeds adapter binding limit ({binding_limit} bytes)"
+            largest_storage <= self.adapter_report.max_storage_buffer_binding_size,
+            "GPU SSIMULACRA2 storage buffer ({largest_storage} bytes) exceeds adapter binding limit ({} bytes)",
+            self.adapter_report.max_storage_buffer_binding_size
+        );
+        anyhow::ensure!(
+            largest_buffer <= self.adapter_report.max_buffer_size,
+            "GPU SSIMULACRA2 buffer ({largest_buffer} bytes) exceeds adapter max buffer size ({} bytes)",
+            self.adapter_report.max_buffer_size
         );
         if let Some(cap) = self.max_vram_bytes {
             anyhow::ensure!(
@@ -1100,15 +1163,23 @@ impl GpuWgpuBackend {
         }
 
         let pipelines = self.ssim2_pipelines();
-        let npix0 = u64::from(width) * u64::from(height);
+        let npix0 = u64::from(tile_width) * u64::from(tile_height);
         let plane3_0_bytes = npix0 * 3 * 4;
         let plane3_1_bytes = scales
             .get(1)
             .map_or(16, |&(w, h)| u64::from(w) * u64::from(h) * 3 * 4);
 
-        let upload_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let tiles_upload_buf = (num_tiles > 1).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smart-compress-ssim2-tiles-upload"),
+                size: expected_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        let tile_upload = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smart-compress-ssim2-upload"),
-            size: npix0 * 4,
+            size: tile_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1131,143 +1202,157 @@ impl GpuWgpuBackend {
         let tmp_a = make_storage(&self.device, "ssim2-tmp-a", plane3_0_bytes);
         let tmp_b = make_storage(&self.device, "ssim2-tmp-b", plane3_0_bytes);
 
-        // Allocate reference scale buffers across all stacks.
-        let mut ref_stacks: Vec<Vec<RefScaleBuffers>> = Vec::with_capacity(bgs.len());
-        for _ in bgs {
-            let mut stack_bufs = Vec::with_capacity(scales.len());
-            for &(sw, sh) in &scales {
-                let s_bytes = u64::from(sw) * u64::from(sh) * 3 * 4;
-                let xyb1 = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ssim2-ref-xyb1"),
-                    size: s_bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let mu1 = make_storage(&self.device, "ssim2-ref-mu1", s_bytes);
-                let sigma1_sq = make_storage(&self.device, "ssim2-ref-s11", s_bytes);
-                stack_bufs.push(RefScaleBuffers {
-                    xyb1,
-                    mu1,
-                    sigma1_sq,
-                });
+        // Allocate independent reference scale buffers for every tile and stack.
+        let mut ref_tiles: Vec<Vec<Vec<RefScaleBuffers>>> = Vec::with_capacity(num_tiles);
+        for _ in 0..num_tiles {
+            let mut ref_stacks: Vec<Vec<RefScaleBuffers>> = Vec::with_capacity(bgs.len());
+            for _ in bgs {
+                let mut stack_bufs = Vec::with_capacity(scales.len());
+                for &(sw, sh) in &scales {
+                    let s_bytes = u64::from(sw) * u64::from(sh) * 3 * 4;
+                    let xyb1 = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ssim2-ref-xyb1"),
+                        size: s_bytes,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let mu1 = make_storage(&self.device, "ssim2-ref-mu1", s_bytes);
+                    let sigma1_sq = make_storage(&self.device, "ssim2-ref-s11", s_bytes);
+                    stack_bufs.push(RefScaleBuffers {
+                        xyb1,
+                        mu1,
+                        sigma1_sq,
+                    });
+                }
+                ref_stacks.push(stack_bufs);
             }
-            ref_stacks.push(stack_bufs);
+            ref_tiles.push(ref_stacks);
         }
 
-        // Execute reference build cleanly per stack & scale so `xyb1` receives
-        // a direct DMA copy of `lin_curr` before in-place XYB conversion.
+        // Build every tile's reference pyramid independently in one command encoder.
         let mut ref_encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("smart-compress-ssim2-ref-encoder"),
             });
-        for (stack_idx, &bg) in bgs.iter().enumerate() {
-            let u_lin = make_uniform(
-                &self.device,
-                "ssim2-ref-lin",
-                &linearize_params(width, height, has_alpha, bg),
-            );
-            let bg_lin = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ssim2-ref-lin"),
-                layout: &pipelines.linearize_layout,
-                entries: &[
-                    bind_entry(0, &upload_buf),
-                    bind_entry(1, &pipelines.lut_buffer),
-                    bind_entry(2, &lin_a),
-                    bind_entry(3, &u_lin),
-                ],
-            });
-            dispatch_steps(
-                &mut ref_encoder,
-                pipelines,
-                &[PassStep {
-                    kind: PassKind::Linearize,
-                    bind_group: bg_lin,
-                    dispatch: ((npix0 as u32).div_ceil(256), 1, 1),
-                }],
-                None,
-            );
-
-            for (s, &(sw, sh)) in scales.iter().enumerate() {
-                let s_npix = sw * sh;
-                let s_bytes = u64::from(s_npix) * 3 * 4;
-                let (lin_curr, lin_next) = if s % 2 == 0 {
-                    (&lin_a, &lin_b)
-                } else {
-                    (&lin_b, &lin_a)
-                };
-                let rs = &ref_stacks[stack_idx][s];
-
-                if let Some(&(nw, nh)) = scales.get(s + 1) {
-                    let u_ds = make_uniform(
-                        &self.device,
-                        "ssim2-ref-ds",
-                        &downsample_params(sw, sh, nw, nh),
-                    );
-                    let bg_ds = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("ssim2-ref-ds"),
-                        layout: &pipelines.downsample_layout,
-                        entries: &[
-                            bind_entry(0, lin_curr),
-                            bind_entry(1, lin_next),
-                            bind_entry(2, &u_ds),
-                        ],
-                    });
-                    dispatch_steps(
-                        &mut ref_encoder,
-                        pipelines,
-                        &[PassStep {
-                            kind: PassKind::Downsample,
-                            bind_group: bg_ds,
-                            dispatch: (nw.div_ceil(16), nh.div_ceil(16), 3),
-                        }],
-                        None,
-                    );
-                }
-
-                // Copy linear RGB to `rs.xyb1`, then convert `rs.xyb1` to XYB in place.
-                ref_encoder.copy_buffer_to_buffer(lin_curr, 0, &rs.xyb1, 0, s_bytes);
-
-                let mut scale_steps = Vec::with_capacity(9);
-                let u_xyb = make_uniform(&self.device, "ssim2-ref-xyb", &xyb_params(s_npix));
-                let bg_xyb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ssim2-ref-xyb"),
-                    layout: &pipelines.xyb_layout,
-                    entries: &[bind_entry(0, &rs.xyb1), bind_entry(1, &u_xyb)],
-                });
-                scale_steps.push(PassStep {
-                    kind: PassKind::Xyb,
-                    bind_group: bg_xyb,
-                    dispatch: (s_npix.div_ceil(256), 1, 1),
-                });
-
-                encode_separable_blur(
-                    &self.device,
-                    pipelines,
-                    &mut scale_steps,
-                    &rs.xyb1,
-                    &rs.xyb1,
-                    &tmp_a,
-                    &tmp_b,
-                    &rs.mu1,
-                    sw,
-                    sh,
+        for (tile_idx, ref_stacks) in ref_tiles.iter().enumerate() {
+            if let Some(upload_all) = &tiles_upload_buf {
+                ref_encoder.copy_buffer_to_buffer(
+                    upload_all,
+                    tile_idx as u64 * tile_bytes,
+                    &tile_upload,
                     0,
+                    tile_bytes,
                 );
-                encode_separable_blur(
+            }
+            for (stack_idx, &bg) in bgs.iter().enumerate() {
+                let u_lin = make_uniform(
                     &self.device,
-                    pipelines,
-                    &mut scale_steps,
-                    &rs.xyb1,
-                    &rs.xyb1,
-                    &tmp_a,
-                    &tmp_b,
-                    &rs.sigma1_sq,
-                    sw,
-                    sh,
-                    1,
+                    "ssim2-ref-lin",
+                    &linearize_params(tile_width, tile_height, has_alpha, bg),
                 );
-                dispatch_steps(&mut ref_encoder, pipelines, &scale_steps, None);
+                let bg_lin = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ssim2-ref-lin"),
+                    layout: &pipelines.linearize_layout,
+                    entries: &[
+                        bind_entry(0, &tile_upload),
+                        bind_entry(1, &pipelines.lut_buffer),
+                        bind_entry(2, &lin_a),
+                        bind_entry(3, &u_lin),
+                    ],
+                });
+                dispatch_steps(
+                    &mut ref_encoder,
+                    pipelines,
+                    &[PassStep {
+                        kind: PassKind::Linearize,
+                        bind_group: bg_lin,
+                        dispatch: ((npix0 as u32).div_ceil(256), 1, 1),
+                    }],
+                    None,
+                );
+
+                for (s, &(sw, sh)) in scales.iter().enumerate() {
+                    let s_npix = sw * sh;
+                    let s_bytes = u64::from(s_npix) * 3 * 4;
+                    let (lin_curr, lin_next) = if s % 2 == 0 {
+                        (&lin_a, &lin_b)
+                    } else {
+                        (&lin_b, &lin_a)
+                    };
+                    let rs = &ref_stacks[stack_idx][s];
+
+                    if let Some(&(nw, nh)) = scales.get(s + 1) {
+                        let u_ds = make_uniform(
+                            &self.device,
+                            "ssim2-ref-ds",
+                            &downsample_params(sw, sh, nw, nh),
+                        );
+                        let bg_ds = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ssim2-ref-ds"),
+                            layout: &pipelines.downsample_layout,
+                            entries: &[
+                                bind_entry(0, lin_curr),
+                                bind_entry(1, lin_next),
+                                bind_entry(2, &u_ds),
+                            ],
+                        });
+                        dispatch_steps(
+                            &mut ref_encoder,
+                            pipelines,
+                            &[PassStep {
+                                kind: PassKind::Downsample,
+                                bind_group: bg_ds,
+                                dispatch: (nw.div_ceil(16), nh.div_ceil(16), 3),
+                            }],
+                            None,
+                        );
+                    }
+
+                    // Copy linear RGB to `rs.xyb1`, then convert `rs.xyb1` to XYB in place.
+                    ref_encoder.copy_buffer_to_buffer(lin_curr, 0, &rs.xyb1, 0, s_bytes);
+
+                    let mut scale_steps = Vec::with_capacity(9);
+                    let u_xyb = make_uniform(&self.device, "ssim2-ref-xyb", &xyb_params(s_npix));
+                    let bg_xyb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ssim2-ref-xyb"),
+                        layout: &pipelines.xyb_layout,
+                        entries: &[bind_entry(0, &rs.xyb1), bind_entry(1, &u_xyb)],
+                    });
+                    scale_steps.push(PassStep {
+                        kind: PassKind::Xyb,
+                        bind_group: bg_xyb,
+                        dispatch: (s_npix.div_ceil(256), 1, 1),
+                    });
+
+                    encode_separable_blur(
+                        &self.device,
+                        pipelines,
+                        &mut scale_steps,
+                        &rs.xyb1,
+                        &rs.xyb1,
+                        &tmp_a,
+                        &tmp_b,
+                        &rs.mu1,
+                        sw,
+                        sh,
+                        0,
+                    );
+                    encode_separable_blur(
+                        &self.device,
+                        pipelines,
+                        &mut scale_steps,
+                        &rs.xyb1,
+                        &rs.xyb1,
+                        &tmp_a,
+                        &tmp_b,
+                        &rs.sigma1_sq,
+                        sw,
+                        sh,
+                        1,
+                    );
+                    dispatch_steps(&mut ref_encoder, pipelines, &scale_steps, None);
+                }
             }
         }
         {
@@ -1275,7 +1360,8 @@ impl GpuWgpuBackend {
                 .gpu_submit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.queue.write_buffer(&upload_buf, 0, rgba_bytes);
+            let upload_target = tiles_upload_buf.as_ref().unwrap_or(&tile_upload);
+            self.queue.write_buffer(upload_target, 0, tiles_rgba);
             let submission = self.queue.submit([ref_encoder.finish()]);
             self.device
                 .poll(wgpu::PollType::Wait {
@@ -1286,24 +1372,28 @@ impl GpuWgpuBackend {
         }
 
         // Pre-compute partial-sums layout & pre-record ALL candidate scoring steps.
-        let mut scale_meta: Vec<Vec<ScaleMeta>> = Vec::with_capacity(bgs.len());
+        let mut tile_scale_meta: Vec<Vec<Vec<ScaleMeta>>> = Vec::with_capacity(num_tiles);
         let mut total_partials_f32 = 0usize;
-        for _ in bgs {
-            let mut meta = Vec::with_capacity(scales.len());
-            for &(sw, sh) in &scales {
-                let s_npix = sw * sh;
-                let num_wg = s_npix
-                    .div_ceil(REDUCE_WORKGROUP_SIZE)
-                    .clamp(1, MAX_REDUCE_WORKGROUPS);
-                meta.push(ScaleMeta {
-                    width: sw,
-                    height: sh,
-                    num_workgroups: num_wg,
-                    out_base_f32: total_partials_f32,
-                });
-                total_partials_f32 += num_wg as usize * CHANNELS * STATS_PER_CHANNEL;
+        for _ in 0..num_tiles {
+            let mut scale_meta: Vec<Vec<ScaleMeta>> = Vec::with_capacity(bgs.len());
+            for _ in bgs {
+                let mut meta = Vec::with_capacity(scales.len());
+                for &(sw, sh) in &scales {
+                    let s_npix = sw * sh;
+                    let num_wg = s_npix
+                        .div_ceil(REDUCE_WORKGROUP_SIZE)
+                        .clamp(1, MAX_REDUCE_WORKGROUPS);
+                    meta.push(ScaleMeta {
+                        width: sw,
+                        height: sh,
+                        num_workgroups: num_wg,
+                        out_base_f32: total_partials_f32,
+                    });
+                    total_partials_f32 += num_wg as usize * CHANNELS * STATS_PER_CHANNEL;
+                }
+                scale_meta.push(meta);
             }
-            scale_meta.push(meta);
+            tile_scale_meta.push(scale_meta);
         }
 
         let total_partials_bytes = (total_partials_f32 * std::mem::size_of::<f32>()) as u64;
@@ -1320,158 +1410,162 @@ impl GpuWgpuBackend {
             mapped_at_creation: false,
         });
 
-        let mut cand_steps = Vec::new();
-        for (stack_idx, &bg) in bgs.iter().enumerate() {
-            let u_lin = make_uniform(
-                &self.device,
-                "ssim2-cand-lin",
-                &linearize_params(width, height, has_alpha, bg),
-            );
-            let bg_lin = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ssim2-cand-lin"),
-                layout: &pipelines.linearize_layout,
-                entries: &[
-                    bind_entry(0, &upload_buf),
-                    bind_entry(1, &pipelines.lut_buffer),
-                    bind_entry(2, &lin_a),
-                    bind_entry(3, &u_lin),
-                ],
-            });
-            cand_steps.push(PassStep {
-                kind: PassKind::Linearize,
-                bind_group: bg_lin,
-                dispatch: ((npix0 as u32).div_ceil(256), 1, 1),
-            });
-
-            for (s, &(sw, sh)) in scales.iter().enumerate() {
-                let s_npix = sw * sh;
-                let (lin_curr, lin_next) = if s % 2 == 0 {
-                    (&lin_a, &lin_b)
-                } else {
-                    (&lin_b, &lin_a)
-                };
-                let rs = &ref_stacks[stack_idx][s];
-                let meta = &scale_meta[stack_idx][s];
-
-                if let Some(&(nw, nh)) = scales.get(s + 1) {
-                    let u_ds = make_uniform(
-                        &self.device,
-                        "ssim2-cand-ds",
-                        &downsample_params(sw, sh, nw, nh),
-                    );
-                    let bg_ds = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("ssim2-cand-ds"),
-                        layout: &pipelines.downsample_layout,
-                        entries: &[
-                            bind_entry(0, lin_curr),
-                            bind_entry(1, lin_next),
-                            bind_entry(2, &u_ds),
-                        ],
-                    });
-                    cand_steps.push(PassStep {
-                        kind: PassKind::Downsample,
-                        bind_group: bg_ds,
-                        dispatch: (nw.div_ceil(16), nh.div_ceil(16), 3),
-                    });
-                }
-
-                // In-place linear RGB -> positive XYB (now `lin_curr` holds `xyb2`).
-                let u_xyb = make_uniform(&self.device, "ssim2-cand-xyb", &xyb_params(s_npix));
-                let bg_xyb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ssim2-cand-xyb"),
-                    layout: &pipelines.xyb_layout,
-                    entries: &[bind_entry(0, lin_curr), bind_entry(1, &u_xyb)],
-                });
-                cand_steps.push(PassStep {
-                    kind: PassKind::Xyb,
-                    bind_group: bg_xyb,
-                    dispatch: (s_npix.div_ceil(256), 1, 1),
-                });
-
-                encode_separable_blur(
+        let mut tile_steps: Vec<Vec<PassStep>> = Vec::with_capacity(num_tiles);
+        for (tile_idx, ref_stacks) in ref_tiles.iter().enumerate() {
+            let mut cand_steps = Vec::new();
+            for (stack_idx, &bg) in bgs.iter().enumerate() {
+                let u_lin = make_uniform(
                     &self.device,
-                    pipelines,
-                    &mut cand_steps,
-                    lin_curr,
-                    lin_curr,
-                    &tmp_a,
-                    &tmp_b,
-                    &mu2,
-                    sw,
-                    sh,
-                    0,
+                    "ssim2-cand-lin",
+                    &linearize_params(tile_width, tile_height, has_alpha, bg),
                 );
-                encode_separable_blur(
-                    &self.device,
-                    pipelines,
-                    &mut cand_steps,
-                    lin_curr,
-                    lin_curr,
-                    &tmp_a,
-                    &tmp_b,
-                    &sigma2_sq,
-                    sw,
-                    sh,
-                    1,
-                );
-                encode_separable_blur(
-                    &self.device,
-                    pipelines,
-                    &mut cand_steps,
-                    &rs.xyb1,
-                    lin_curr,
-                    &tmp_a,
-                    &tmp_b,
-                    &sigma12,
-                    sw,
-                    sh,
-                    2,
-                );
-
-                let u_maps = make_uniform(
-                    &self.device,
-                    "ssim2-maps",
-                    &maps_params(s_npix, meta.num_workgroups, meta.out_base_f32 as u32),
-                );
-                let bg_maps = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ssim2-maps"),
-                    layout: &pipelines.maps_reduce_layout,
+                let bg_lin = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ssim2-cand-lin"),
+                    layout: &pipelines.linearize_layout,
                     entries: &[
-                        bind_entry(0, &rs.mu1),
-                        bind_entry(1, &mu2),
-                        bind_entry(2, &rs.sigma1_sq),
-                        bind_entry(3, &sigma2_sq),
-                        bind_entry(4, &sigma12),
-                        bind_entry(5, &rs.xyb1),
-                        bind_entry(6, lin_curr),
-                        bind_entry(7, &partials),
-                        bind_entry(8, &u_maps),
+                        bind_entry(0, &tile_upload),
+                        bind_entry(1, &pipelines.lut_buffer),
+                        bind_entry(2, &lin_a),
+                        bind_entry(3, &u_lin),
                     ],
                 });
                 cand_steps.push(PassStep {
-                    kind: PassKind::MapsReduce,
-                    bind_group: bg_maps,
-                    dispatch: (meta.num_workgroups, 3, 1),
+                    kind: PassKind::Linearize,
+                    bind_group: bg_lin,
+                    dispatch: ((npix0 as u32).div_ceil(256), 1, 1),
                 });
+
+                for (s, &(sw, sh)) in scales.iter().enumerate() {
+                    let s_npix = sw * sh;
+                    let (lin_curr, lin_next) = if s % 2 == 0 {
+                        (&lin_a, &lin_b)
+                    } else {
+                        (&lin_b, &lin_a)
+                    };
+                    let rs = &ref_stacks[stack_idx][s];
+                    let meta = &tile_scale_meta[tile_idx][stack_idx][s];
+
+                    if let Some(&(nw, nh)) = scales.get(s + 1) {
+                        let u_ds = make_uniform(
+                            &self.device,
+                            "ssim2-cand-ds",
+                            &downsample_params(sw, sh, nw, nh),
+                        );
+                        let bg_ds = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ssim2-cand-ds"),
+                            layout: &pipelines.downsample_layout,
+                            entries: &[
+                                bind_entry(0, lin_curr),
+                                bind_entry(1, lin_next),
+                                bind_entry(2, &u_ds),
+                            ],
+                        });
+                        cand_steps.push(PassStep {
+                            kind: PassKind::Downsample,
+                            bind_group: bg_ds,
+                            dispatch: (nw.div_ceil(16), nh.div_ceil(16), 3),
+                        });
+                    }
+
+                    // In-place linear RGB -> positive XYB (now `lin_curr` holds `xyb2`).
+                    let u_xyb = make_uniform(&self.device, "ssim2-cand-xyb", &xyb_params(s_npix));
+                    let bg_xyb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ssim2-cand-xyb"),
+                        layout: &pipelines.xyb_layout,
+                        entries: &[bind_entry(0, lin_curr), bind_entry(1, &u_xyb)],
+                    });
+                    cand_steps.push(PassStep {
+                        kind: PassKind::Xyb,
+                        bind_group: bg_xyb,
+                        dispatch: (s_npix.div_ceil(256), 1, 1),
+                    });
+
+                    encode_separable_blur(
+                        &self.device,
+                        pipelines,
+                        &mut cand_steps,
+                        lin_curr,
+                        lin_curr,
+                        &tmp_a,
+                        &tmp_b,
+                        &mu2,
+                        sw,
+                        sh,
+                        0,
+                    );
+                    encode_separable_blur(
+                        &self.device,
+                        pipelines,
+                        &mut cand_steps,
+                        lin_curr,
+                        lin_curr,
+                        &tmp_a,
+                        &tmp_b,
+                        &sigma2_sq,
+                        sw,
+                        sh,
+                        1,
+                    );
+                    encode_separable_blur(
+                        &self.device,
+                        pipelines,
+                        &mut cand_steps,
+                        &rs.xyb1,
+                        lin_curr,
+                        &tmp_a,
+                        &tmp_b,
+                        &sigma12,
+                        sw,
+                        sh,
+                        2,
+                    );
+
+                    let u_maps = make_uniform(
+                        &self.device,
+                        "ssim2-maps",
+                        &maps_params(s_npix, meta.num_workgroups, meta.out_base_f32 as u32),
+                    );
+                    let bg_maps = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ssim2-maps"),
+                        layout: &pipelines.maps_reduce_layout,
+                        entries: &[
+                            bind_entry(0, &rs.mu1),
+                            bind_entry(1, &mu2),
+                            bind_entry(2, &rs.sigma1_sq),
+                            bind_entry(3, &sigma2_sq),
+                            bind_entry(4, &sigma12),
+                            bind_entry(5, &rs.xyb1),
+                            bind_entry(6, lin_curr),
+                            bind_entry(7, &partials),
+                            bind_entry(8, &u_maps),
+                        ],
+                    });
+                    cand_steps.push(PassStep {
+                        kind: PassKind::MapsReduce,
+                        bind_group: bg_maps,
+                        dispatch: (meta.num_workgroups, 3, 1),
+                    });
+                }
             }
+            tile_steps.push(cand_steps);
         }
 
-        // Wait for the reference build submission to finish? No, `wgpu` orders
-        // queue submissions automatically, so the next candidate submission
-        // sees the completed reference buffers.
         Ok(GpuSsim2Reference {
-            width,
-            height,
+            width: tile_width,
+            height: tile_height,
+            num_tiles,
             has_alpha,
-            scale_meta,
-            _ref_stacks: ref_stacks,
+            tile_scale_meta,
+            _ref_tiles: ref_tiles,
             scratch: Mutex::new(Ssim2Scratch {
-                upload_buf,
+                tiles_upload_buf,
+                tile_upload,
+                tile_bytes,
                 partials,
                 readback,
                 total_partials_bytes,
                 total_partials_f32,
-                steps: cand_steps,
+                tile_steps,
                 _buffers: vec![lin_a, lin_b, mu2, sigma2_sq, sigma12, tmp_a, tmp_b],
             }),
             pack_pool: Mutex::new(Vec::new()),
@@ -1515,7 +1609,7 @@ impl GpuWgpuBackend {
         self.score_ssim2_with_reference_rgba(reference, rgba_bytes, dims, pack_ms)
     }
 
-    /// Score pre-packed RGBA8 candidate bytes against a resident
+    /// Score pre-packed RGBA8 candidate bytes against a single-tile resident
     /// [`GpuSsim2Reference`]. Performs no Rayon work while holding any lock.
     pub fn score_ssim2_with_reference_rgba(
         &self,
@@ -1524,18 +1618,37 @@ impl GpuWgpuBackend {
         dims: (u32, u32),
         pre_upload_ms: u64,
     ) -> anyhow::Result<(f32, GpuTimingBreakdown)> {
-        if dims != (reference.width, reference.height) {
+        self.score_ssim2_tiles_rgba(reference, rgba_bytes, dims, 1, pre_upload_ms)
+    }
+
+    /// Score `num_tiles` contiguous pre-packed RGBA8 candidate tiles against a
+    /// resident [`GpuSsim2Reference`] in one upload, one command submission, and
+    /// one readback. Performs no Rayon work while holding any lock.
+    pub fn score_ssim2_tiles_rgba(
+        &self,
+        reference: &GpuSsim2Reference,
+        tiles_rgba: &[u8],
+        tile_dims: (u32, u32),
+        num_tiles: usize,
+        pre_upload_ms: u64,
+    ) -> anyhow::Result<(f32, GpuTimingBreakdown)> {
+        if tile_dims != (reference.width, reference.height) {
             return Err(MetricError::DimensionMismatch {
                 original: (reference.width, reference.height),
-                candidate: dims,
+                candidate: tile_dims,
             }
             .into());
         }
-        let expected_bytes = u64::from(dims.0) * u64::from(dims.1) * 4;
         anyhow::ensure!(
-            rgba_bytes.len() as u64 == expected_bytes,
+            num_tiles == reference.num_tiles,
+            "GPU SSIMULACRA2 tile count mismatch: expected {}, got {num_tiles}",
+            reference.num_tiles
+        );
+        let expected_bytes = u64::from(tile_dims.0) * u64::from(tile_dims.1) * 4 * num_tiles as u64;
+        anyhow::ensure!(
+            tiles_rgba.len() as u64 == expected_bytes,
             "GPU SSIMULACRA2 RGBA buffer length mismatch: expected {expected_bytes}, got {}",
-            rgba_bytes.len()
+            tiles_rgba.len()
         );
 
         let pipelines = self.ssim2_pipelines();
@@ -1550,7 +1663,11 @@ impl GpuWgpuBackend {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let upload_start = Instant::now();
-            self.queue.write_buffer(&scratch.upload_buf, 0, rgba_bytes);
+            let upload_target = scratch
+                .tiles_upload_buf
+                .as_ref()
+                .unwrap_or(&scratch.tile_upload);
+            self.queue.write_buffer(upload_target, 0, tiles_rgba);
             let upload_ms = pre_upload_ms.saturating_add(upload_start.elapsed().as_millis() as u64);
 
             let mut encoder = self
@@ -1558,7 +1675,26 @@ impl GpuWgpuBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("smart-compress-ssim2-cand-encoder"),
                 });
-            dispatch_steps(&mut encoder, pipelines, &scratch.steps, timer.as_ref());
+            let n_tiles = scratch.tile_steps.len();
+            for (tile_idx, steps) in scratch.tile_steps.iter().enumerate() {
+                if let Some(upload_all) = &scratch.tiles_upload_buf {
+                    encoder.copy_buffer_to_buffer(
+                        upload_all,
+                        tile_idx as u64 * scratch.tile_bytes,
+                        &scratch.tile_upload,
+                        0,
+                        scratch.tile_bytes,
+                    );
+                }
+                dispatch_steps_range(
+                    &mut encoder,
+                    pipelines,
+                    steps,
+                    timer.as_ref(),
+                    tile_idx == 0,
+                    tile_idx + 1 == n_tiles,
+                );
+            }
             if let Some(timer) = &timer {
                 timer.resolve(&mut encoder);
             }
@@ -1606,11 +1742,17 @@ impl GpuWgpuBackend {
             (upload_ms, compute_ms, readback_ms, partials)
         };
 
-        let score = reference
-            .scale_meta
+        let tile_scores: Vec<f64> = reference
+            .tile_scale_meta
             .iter()
-            .map(|stack| finalize_score_from_partials(&partials, stack))
-            .fold(f64::INFINITY, f64::min) as f32;
+            .map(|stacks| {
+                stacks
+                    .iter()
+                    .map(|stack| finalize_score_from_partials(&partials, stack))
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        let score = aggregate_tile_scores(&tile_scores) as f32;
 
         let timestamp_ns = timer.as_ref().and_then(|t| self.pass_nanos(t).ok());
         Ok((
@@ -1894,6 +2036,143 @@ mod tests {
             assert!(
                 (score - baseline).abs() < 1e-4,
                 "concurrent score {score} differed from baseline {baseline}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_ssim2_independent_tiles_match_cpu_and_eliminate_cross_tile_seams() {
+        let Some(gpu) = gpu_or_skip(GpuWgpuBackend::new()) else {
+            return;
+        };
+
+        // 4 tiles with sharply different base luminances (simulating high-contrast
+        // tile borders where stitching would create huge artificial step seams).
+        let tw = 128_u32;
+        let th = 128_u32;
+        let orig_tiles: Vec<DynamicImage> = [0_u32, 80, 160, 230]
+            .into_iter()
+            .map(|bias| {
+                DynamicImage::ImageRgb8(RgbImage::from_fn(tw, th, |x, y| {
+                    let base = bias as u8;
+                    let pat = (((x * 7 + y * 13) % 24) as u8).saturating_sub(12);
+                    image::Rgb([
+                        base.saturating_add(pat),
+                        base.saturating_sub(pat / 2),
+                        base.saturating_add(pat / 2),
+                    ])
+                }))
+            })
+            .collect();
+        let cand_tiles: Vec<DynamicImage> = orig_tiles
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                DynamicImage::ImageRgb8(make_noisy_variant(
+                    img.as_rgb8().unwrap(),
+                    (i as i16 + 1) * 4,
+                ))
+            })
+            .collect();
+
+        let pack_all = |imgs: &[DynamicImage]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tmp = Vec::new();
+            for img in imgs {
+                let bytes = pack_rgba8_into(img, &mut tmp);
+                out.extend_from_slice(bytes);
+            }
+            out
+        };
+        let orig_packed = pack_all(&orig_tiles);
+        let cand_packed = pack_all(&cand_tiles);
+
+        let gpu_ref = gpu
+            .prepare_ssim2_tiles_rgba(&orig_packed, tw, th, orig_tiles.len(), false)
+            .unwrap();
+        let (gpu_score, _) = gpu
+            .score_ssim2_tiles_rgba(&gpu_ref, &cand_packed, (tw, th), cand_tiles.len(), 0)
+            .unwrap();
+
+        let cpu_per_tile: Vec<f64> = orig_tiles
+            .iter()
+            .zip(cand_tiles.iter())
+            .map(|(o, c)| f64::from(cpu_ssim2(o, c)))
+            .collect();
+        let cpu_expected = aggregate_tile_scores(&cpu_per_tile) as f32;
+        let delta = (gpu_score - cpu_expected).abs();
+        assert!(
+            delta <= 0.05,
+            "tiled GPU/CPU parity exceeded 0.05: cpu={cpu_expected:.5} gpu={gpu_score:.5} delta={delta:.5}"
+        );
+
+        // Also verify identical tiles score exactly 100.0.
+        let (id_score, _) = gpu
+            .score_ssim2_tiles_rgba(&gpu_ref, &orig_packed, (tw, th), orig_tiles.len(), 0)
+            .unwrap();
+        assert!(
+            (id_score - 100.0).abs() < 1e-4,
+            "identical tiles should score 100.0, got {id_score}"
+        );
+
+        // Verify real >16 MP photo (17.9 MP -> 9 independent 1024x1024 tiles)
+        // matches CPU fast-ssim2 within 0.05 without cross-tile seam bias.
+        let large_path = sample_path("picsum-1043-5184x3456.jpg");
+        if large_path.exists() {
+            let orig = image::open(&large_path).unwrap();
+            let tiles = crate::scoring::select_metric_tiles(&orig);
+            assert_eq!(tiles.len(), 9);
+            let mut orig_buf = Vec::new();
+            let mut cand_buf = Vec::new();
+            crate::scoring::extract_tiles_rgba_into(&orig, &tiles, &mut orig_buf);
+            // Degrade tile 4's pixels to verify independent scoring catches it.
+            let mut cand_rgb = orig.to_rgb8();
+            let t4 = tiles[4];
+            for y in t4.y..t4.y + t4.height {
+                for x in t4.x..t4.x + t4.width {
+                    let p = cand_rgb.get_pixel_mut(x, y);
+                    p[0] = p[0].saturating_add(12);
+                    p[1] = p[1].saturating_sub(10);
+                }
+            }
+            let cand = DynamicImage::ImageRgb8(cand_rgb);
+            crate::scoring::extract_tiles_rgba_into(&cand, &tiles, &mut cand_buf);
+
+            let gpu_ref = gpu
+                .prepare_ssim2_tiles_rgba(
+                    &orig_buf,
+                    tiles[0].width,
+                    tiles[0].height,
+                    tiles.len(),
+                    false,
+                )
+                .unwrap();
+            let (gpu_large, _) = gpu
+                .score_ssim2_tiles_rgba(
+                    &gpu_ref,
+                    &cand_buf,
+                    (tiles[0].width, tiles[0].height),
+                    tiles.len(),
+                    0,
+                )
+                .unwrap();
+            let cpu_scores: Vec<f64> = tiles
+                .iter()
+                .map(|&rect| {
+                    let ot = crate::scoring::extract_tile_image(&orig, rect);
+                    let ct = crate::scoring::extract_tile_image(&cand, rect);
+                    f64::from(cpu_ssim2(&ot, &ct))
+                })
+                .collect();
+            let cpu_large = aggregate_tile_scores(&cpu_scores) as f32;
+            let delta = (gpu_large - cpu_large).abs();
+            assert!(
+                delta <= 0.05,
+                "17.9 MP tiled GPU/CPU parity exceeded 0.05: cpu={cpu_large:.5} gpu={gpu_large:.5} delta={delta:.5}"
+            );
+            assert!(
+                gpu_large < 95.0,
+                "degraded centre tile should pull aggregate below 95, got {gpu_large}"
             );
         }
     }

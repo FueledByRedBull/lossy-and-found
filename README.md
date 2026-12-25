@@ -15,8 +15,8 @@ You pick a quality floor and the program searches each format concurrently to
 find the smallest passing file. Candidates are decoded and scored in-process
 against the original using GPU-accelerated SSIMULACRA2 (falling back to CPU
 automatically), and originals are never overwritten. On a 16-thread Windows
-machine with a discrete GPU, a 7.7 MP photo finishes in about 5 seconds and a
-12 MP photo in 7 to 9 seconds.
+machine with a discrete GPU, a 7.7 MP photo finishes in about 4.3 seconds and a
+12 MP photo in 8 to 9 seconds.
 
 Pre-1.0 and packaged for Windows x64 only: flags and report fields can still
 change. The repository is `lossy-and-found`; the binaries it builds are
@@ -31,11 +31,11 @@ smallest`:
 | Photo | Original | Result | Smaller by |
 |---|---:|---|---:|
 | `picsum-1015`, 12 MP | 1,690,868 | 1,377,253, JPEG XL | 18.5% |
-| `picsum-1043`, 16.7 MP | 2,676,881 | 1,993,548, JPEG XL | 25.5% |
+| `picsum-1043`, 16.7 MP | 2,676,881 | 1,974,378, JPEG XL | 26.2% |
 | `picsum-433`, 7.7 MP | 633,331 | 421,086, AVIF | 33.5% |
 | `picsum-237`, 6 MP | 446,804 | 248,056, AVIF | 44.5% |
 | `picsum-63`, 1.7 MP | 41,441 | 14,594, AVIF | 64.8% |
-| All ten | 8,036,175 | 5,953,274 | 25.9% |
+| All ten | 8,036,175 | 5,934,104 | 26.2% |
 
 Sizes are in bytes. These photos start as lossy JPEGs, which limits the gain;
 at the `strict` preset (visually lossless, floor 90) the six larger ones cannot
@@ -103,7 +103,7 @@ Summary: 1 improved, 0 kept as they were, 0 skipped, 0 failed
 
 The 633,331-byte JPEG becomes a 421,086-byte AVIF (33.5% smaller, SSIMULACRA2
 80.3 against a floor of 80) in an `optimized` folder next to the original, in
-under 5 seconds on 16 logical cores with a discrete GPU (about 6 seconds with
+about 4.3 seconds on 16 logical cores with a discrete GPU (about 5 seconds with
 `--workers 6`).
 
 ## Usage

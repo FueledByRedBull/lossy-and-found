@@ -48,7 +48,7 @@ mod stages;
 #[cfg(test)]
 mod tests;
 
-const SCORING_VERSION: &str = "score-v10";
+const SCORING_VERSION: &str = "score-v11";
 
 /// Folder next to an input that outputs go to when no output folder is given.
 const DEFAULT_OUTPUT_DIR: &str = "optimized";
@@ -374,7 +374,7 @@ struct CandidateEvaluationRequest<'a> {
     candidate_dir: &'a Path,
     policy: &'a DecisionPolicy,
     cache_source_hash: Option<&'a str>,
-    external_metric_original: Option<&'a Path>,
+    external_metric_original: Option<&'a [PathBuf]>,
     candidate_index: usize,
     progress_index: usize,
     progress_total: usize,
@@ -401,7 +401,7 @@ struct QualityRefinementRequest<'a> {
     candidate_dir: &'a Path,
     policy: &'a DecisionPolicy,
     cache_source_hash: Option<&'a str>,
-    external_metric_original: Option<&'a Path>,
+    external_metric_original: Option<&'a [PathBuf]>,
 }
 
 struct ScoreDecodedRequest<'a> {
@@ -411,7 +411,7 @@ struct ScoreDecodedRequest<'a> {
     gpu_preprocess_fallback_reason: Option<&'a str>,
     decoded: &'a image::DynamicImage,
     has_alpha: bool,
-    external_metric_original: Option<&'a Path>,
+    external_metric_original: Option<&'a [PathBuf]>,
     candidate_dir: &'a Path,
     candidate_index: usize,
 }

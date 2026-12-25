@@ -252,7 +252,7 @@ All ten sample photos in `samples/photos/` with `--target smallest`:
 |---|---:|---|---:|---:|---:|
 | picsum-1015, 12 MP | 1,690,868 | JPEG XL q82/e5 | 1,377,253 | 80.7 | 18.5% |
 | picsum-1025, 12 MP | 1,904,469 | JPEG XL q81/e3 | 1,484,710 | 80.2 | 22.0% |
-| picsum-1043, 16.7 MP | 2,676,881 | JPEG XL q68/e3 | 1,993,548 | 80.4 | 25.5% |
+| picsum-1043, 16.7 MP | 2,676,881 | JPEG XL q67/e3 | 1,974,378 | 80.5 | 26.2% |
 | picsum-1069, 3.8 MP | 241,164 | JPEG q77 | 194,184 | 80.4 | 19.5% |
 | picsum-237, 6 MP | 446,804 | AVIF q62/e6 | 248,056 | 81.2 | 44.5% |
 | picsum-31, 1.7 MP, greyscale | 78,994 | AVIF q60/e6 | 44,338 | 80.6 | 43.9% |
@@ -260,18 +260,18 @@ All ten sample photos in `samples/photos/` with `--target smallest`:
 | picsum-44, 1.7 MP, fog | 98,932 | AVIF q62/e6 | 63,850 | 80.6 | 35.5% |
 | picsum-63, 1.7 MP, studio | 41,441 | AVIF q54/e6 | 14,594 | 80.6 | 64.8% |
 | picsum-72, 1.7 MP, greyscale | 223,291 | JPEG XL q65/e5 | 111,655 | 80.1 | 50.0% |
-| All ten | 8,036,175 | | 5,953,274 | | 25.9% |
+| All ten | 8,036,175 | | 5,934,104 | | 26.2% |
 
-Every winner is identical between `--workers 6` and the default 16 workers, saving 228,737 bytes more than the earlier staged baseline (5,953,274 B vs 6,182,011 B) with 0 failures.
+Nine of the ten winners are byte-identical between `--workers 6` and the default 16 workers (`picsum-72` picks AVIF q56/e6 at 112,453 B under `--workers 6`, 798 B larger, because barrier-free workers finish in a different order), saving 247,907 bytes more than the earlier staged baseline (5,934,104 B vs 6,182,011 B) with 0 failures.
 
 End-to-end wall times on the same machine:
 
 | Workload | Earlier baseline (staged, external `ssimulacra2`) | Adaptive + GPU SSIMULACRA2 (`--workers 6`) | Adaptive + GPU SSIMULACRA2 (default 16 workers) |
 |---|---:|---:|---:|
-| `picsum-433` (7.7 MP, `web`) | 18.7 s (7 cores) | 5.85 s | 4.90 s |
-| `picsum-1015` (12 MP, `web`) | 29.3 s (6 cores) | - | 7.26 s |
-| `picsum-1015` (12 MP, `smallest`) | 37.8 s (6 cores) | 12.86 s | 9.01 s |
-| All ten photos (`smallest`) | 131.8 s (6 cores) | 54.83 s | 45.08 s |
+| `picsum-433` (7.7 MP, `web`) | 18.7 s (7 cores) | 4.97 s | 4.25 s |
+| `picsum-1015` (12 MP, `web`) | 29.3 s (6 cores) | - | 7.77 s |
+| `picsum-1015` (12 MP, `smallest`) | 37.8 s (6 cores) | 12.80 s | 9.26 s |
+| All ten photos (`smallest`) | 131.8 s (6 cores) | 60.21 s | 35.39 s |
 
 GPU SSIMULACRA2 scoring on a 12 MP candidate (`picsum-1015`) takes about 33 to 41 ms end to end (matching `fast-ssim2` 0.9.0 within 0.0013 points on `picsum-1015` and 0.039 points on `picsum-63`), compared with 643 ms in-process on CPU and about 3,033 ms via the external `ssimulacra2` process.
 
