@@ -87,8 +87,11 @@ pub enum ReportFormat {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SearchMode {
-    /// A coarse grid of qualities, then refinement rounds around the crossing.
+    /// Continuous barrier-free parallel multi-format R-D search with log-gap
+    /// and PCHIP interpolation, early monotonicity abort, and selective polish.
     #[default]
+    Adaptive,
+    /// A coarse grid of qualities, then refinement rounds around the crossing.
     Staged,
     /// A start predicted from the target score and the image, then rounds
     /// inside the range its measured error allows.
@@ -114,14 +117,16 @@ impl SpeedPreset {
         }
     }
 
-    /// Effort for the coarse first pass. AVIF is by far the slowest encoder
-    /// here, so its coarse pass runs faster; the other formats keep their
-    /// final effort, because a cheaper JPEG XL effort scores differently
-    /// enough to misplace the floor. `fast` has no refinement pass.
+    /// Effort for the coarse first pass. AVIF and JPEG XL are the slowest
+    /// encoders here, so their coarse pass runs faster while the competitive
+    /// final bracket is still re-encoded at [`Self::effort`]. `fast` has no
+    /// refinement pass.
     pub fn probe_effort(self, codec: Codec) -> u8 {
         match (codec, self) {
             (Codec::Avif, Self::Balanced) => 8,
             (Codec::Avif, Self::Exhaustive) => 6,
+            (Codec::Jxl, Self::Balanced) => 3,
+            (Codec::Jxl, Self::Exhaustive) => 5,
             _ => self.effort(codec),
         }
     }
@@ -330,7 +335,7 @@ impl Default for CliConfig {
             parallelism: ParallelismOverrides::default(),
             allow_larger: false,
             max_input_bytes: crate::image_probe::DEFAULT_MAX_INPUT_BYTES,
-            max_pixels: 100_000_000,
+            max_pixels: 250_000_000,
             max_width: crate::image_probe::DEFAULT_MAX_IMAGE_WIDTH,
             max_height: crate::image_probe::DEFAULT_MAX_IMAGE_HEIGHT,
             max_decoded_bytes: crate::image_probe::DEFAULT_MAX_DECODED_BYTES,
@@ -348,6 +353,16 @@ impl CliConfig {
     pub fn candidate_timeout(&self) -> Duration {
         self.candidate_timeout
             .unwrap_or_else(|| self.speed.timeout())
+    }
+
+    /// Timeout for a single candidate encode/decode scaled for large images.
+    /// An explicit [`Self::candidate_timeout`] override always wins.
+    pub fn candidate_timeout_for_pixels(&self, pixels: u64) -> Duration {
+        if let Some(explicit) = self.candidate_timeout {
+            return explicit;
+        }
+        let scaled = Duration::from_secs((pixels / 1_000_000).saturating_mul(2));
+        self.speed.timeout().max(scaled)
     }
 }
 
@@ -617,5 +632,67 @@ mod tests {
         .unwrap();
 
         assert_eq!(parsed.gpu.unwrap().max_vram_bytes, Some(4096));
+    }
+
+    #[test]
+    fn default_max_pixels_allows_200mp_photos() {
+        assert_eq!(CliConfig::default().max_pixels, 250_000_000);
+    }
+
+    #[test]
+    fn candidate_timeout_scales_with_pixels_unless_explicit() {
+        let mut config = CliConfig {
+            speed: SpeedPreset::Fast,
+            ..CliConfig::default()
+        };
+        assert_eq!(
+            config.candidate_timeout_for_pixels(12_000_000).as_secs(),
+            30
+        );
+        assert_eq!(
+            config.candidate_timeout_for_pixels(15_000_000).as_secs(),
+            30
+        );
+        assert_eq!(
+            config.candidate_timeout_for_pixels(200_000_000).as_secs(),
+            400
+        );
+
+        config.speed = SpeedPreset::Balanced;
+        assert_eq!(
+            config.candidate_timeout_for_pixels(60_000_000).as_secs(),
+            120
+        );
+        assert_eq!(
+            config.candidate_timeout_for_pixels(200_000_000).as_secs(),
+            400
+        );
+
+        config.speed = SpeedPreset::Exhaustive;
+        assert_eq!(
+            config.candidate_timeout_for_pixels(100_000_000).as_secs(),
+            300
+        );
+        assert_eq!(
+            config.candidate_timeout_for_pixels(200_000_000).as_secs(),
+            400
+        );
+
+        config.candidate_timeout = Some(Duration::from_secs(45));
+        assert_eq!(
+            config.candidate_timeout_for_pixels(200_000_000).as_secs(),
+            45
+        );
+    }
+
+    #[test]
+    fn jxl_uses_faster_probe_effort_in_balanced_and_exhaustive() {
+        assert_eq!(SpeedPreset::Fast.probe_effort(Codec::Jxl), 3);
+        assert_eq!(SpeedPreset::Balanced.probe_effort(Codec::Jxl), 3);
+        assert_eq!(SpeedPreset::Balanced.effort(Codec::Jxl), 5);
+        assert_eq!(SpeedPreset::Exhaustive.probe_effort(Codec::Jxl), 5);
+        assert_eq!(SpeedPreset::Exhaustive.effort(Codec::Jxl), 7);
+        assert_eq!(SpeedPreset::Balanced.probe_effort(Codec::Avif), 8);
+        assert_eq!(SpeedPreset::Exhaustive.probe_effort(Codec::Avif), 6);
     }
 }

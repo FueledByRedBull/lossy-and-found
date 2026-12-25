@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -10,12 +10,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use smart_compress_codecs::{Codec, EncodedArtifact, EncoderSettings, ToolInventory};
 use smart_compress_metrics::QualityScore;
+use tempfile::NamedTempFile;
 
-use crate::{
-    atomic_file::{atomic_copy, atomic_write},
-    candidate::ActualScoreBackend,
-    config::CacheConfig,
-};
+use crate::{atomic_file::atomic_write, candidate::ActualScoreBackend, config::CacheConfig};
 
 /// Written when a cache directory is created. Pruning and storing refuse a
 /// non-empty directory without it, so a wrong `--cache-dir` is left alone.
@@ -128,6 +125,21 @@ impl CandidateCache {
         has_alpha: bool,
         output_path: &Path,
     ) -> Result<Option<EncodedArtifact>> {
+        Ok(self
+            .load_with_hash(source_hash, codec, settings, has_alpha, output_path)?
+            .map(|(artifact, _)| artifact))
+    }
+
+    /// Copies a cached candidate to `output_path`, verifying and returning its
+    /// BLAKE3 hash in a single read pass so callers do not re-hash it.
+    pub fn load_with_hash(
+        &self,
+        source_hash: &str,
+        codec: Codec,
+        settings: &EncoderSettings,
+        has_alpha: bool,
+        output_path: &Path,
+    ) -> Result<Option<(EncodedArtifact, String)>> {
         let cache_path = self.cache_path(source_hash, codec, settings, has_alpha);
         if !cache_path.is_file() {
             return Ok(None);
@@ -137,40 +149,49 @@ impl CandidateCache {
         else {
             return Ok(None);
         };
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating candidate directory {}", parent.display()))?;
-        }
-        atomic_copy(&cache_path, output_path, false).with_context(|| {
-            format!(
-                "copying cached candidate {} to {}",
-                cache_path.display(),
-                output_path.display()
-            )
-        })?;
-        // The copy is hashed, not the cache file, so what was checked is what is used.
-        if file_hash(output_path)? != expected_hash.trim() {
+        let parent = output_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating candidate directory {}", parent.display()))?;
+        // Hash the exact bytes written into the temporary file before publishing,
+        // so a mismatch never reaches `output_path` and only one read pass runs.
+        let (size_bytes, hash, temporary) = copy_to_temp_and_hash(&cache_path, parent)
+            .with_context(|| {
+                format!(
+                    "copying cached candidate {} to {}",
+                    cache_path.display(),
+                    output_path.display()
+                )
+            })?;
+        if hash != expected_hash.trim() {
             let _ = fs::remove_file(output_path);
             anyhow::bail!(
                 "cached candidate {} does not match its hash; encoding it again",
                 cache_path.file_name().unwrap_or_default().to_string_lossy()
             );
         }
-        let size_bytes = fs::metadata(output_path)
-            .with_context(|| format!("reading metadata for {}", output_path.display()))?
-            .len();
         if size_bytes == 0 {
             anyhow::bail!("cached candidate {} is empty", cache_path.display());
         }
-        Ok(Some(EncodedArtifact {
-            codec,
-            settings: settings.clone(),
-            path: output_path.to_path_buf(),
-            size_bytes,
-            encode_ms: 0,
-            backend: "cache".to_string(),
-            warnings: vec!["cache hit".to_string()],
-        }))
+        temporary
+            .persist(output_path)
+            .map(|_| ())
+            .map_err(|error| error.error)
+            .with_context(|| format!("atomically publishing {}", output_path.display()))?;
+        Ok(Some((
+            EncodedArtifact {
+                codec,
+                settings: settings.clone(),
+                path: output_path.to_path_buf(),
+                size_bytes,
+                encode_ms: 0,
+                backend: "cache".to_string(),
+                warnings: vec!["cache hit".to_string()],
+            },
+            hash,
+        )))
     }
 
     pub fn store(
@@ -179,32 +200,48 @@ impl CandidateCache {
         artifact: &EncodedArtifact,
         has_alpha: bool,
     ) -> Result<()> {
+        self.store_with_hash(source_hash, artifact, has_alpha)
+            .map(|_| ())
+    }
+
+    /// Stores `artifact` in the cache, hashing it in a single pass while
+    /// copying, and returns the BLAKE3 hash for reuse in metadata caching.
+    pub fn store_with_hash(
+        &self,
+        source_hash: &str,
+        artifact: &EncodedArtifact,
+        has_alpha: bool,
+    ) -> Result<String> {
         self.ensure_marker()?;
         let cache_path =
             self.cache_path(source_hash, artifact.codec, &artifact.settings, has_alpha);
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating cache directory {}", parent.display()))?;
-        }
-        let copied = atomic_copy(&artifact.path, &cache_path, false).with_context(|| {
-            format!(
-                "copying candidate {} to cache {}",
-                artifact.path.display(),
-                cache_path.display()
-            )
-        })?;
+        let parent = cache_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating cache directory {}", parent.display()))?;
+        let (copied, hash, temporary) = copy_to_temp_and_hash(&artifact.path, parent)
+            .with_context(|| {
+                format!(
+                    "copying candidate {} to cache {}",
+                    artifact.path.display(),
+                    cache_path.display()
+                )
+            })?;
         anyhow::ensure!(
             copied == artifact.size_bytes,
             "cache candidate size changed while publishing: copied {copied}, expected {}",
             artifact.size_bytes
         );
-        let hash = file_hash(&cache_path)?;
-        anyhow::ensure!(
-            file_hash(&artifact.path)? == hash,
-            "cache candidate hash changed while publishing"
-        );
+        temporary
+            .persist(&cache_path)
+            .map(|_| ())
+            .map_err(|error| error.error)
+            .with_context(|| format!("atomically publishing {}", cache_path.display()))?;
         atomic_write(&cache_path.with_extension(HASH_EXTENSION), hash.as_bytes())
-            .context("writing cache candidate hash")
+            .context("writing cache candidate hash")?;
+        Ok(hash)
     }
 
     pub fn load_metadata(
@@ -216,6 +253,34 @@ impl CandidateCache {
         scoring_signature: &str,
         artifact: &Path,
     ) -> Result<Option<CachedCandidateMetadata>> {
+        let size_bytes = fs::metadata(artifact)
+            .with_context(|| format!("reading metadata for {}", artifact.display()))?
+            .len();
+        let hash = file_hash(artifact)?;
+        self.load_metadata_with_hash(
+            source_hash,
+            codec,
+            settings,
+            has_alpha,
+            scoring_signature,
+            size_bytes,
+            &hash,
+        )
+    }
+
+    /// Loads cached quality metadata matching a precomputed artifact size and
+    /// BLAKE3 hash without re-reading or re-hashing the file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_metadata_with_hash(
+        &self,
+        source_hash: &str,
+        codec: Codec,
+        settings: &EncoderSettings,
+        has_alpha: bool,
+        scoring_signature: &str,
+        artifact_size_bytes: u64,
+        artifact_blake3: &str,
+    ) -> Result<Option<CachedCandidateMetadata>> {
         let metadata_path =
             self.metadata_path(source_hash, codec, settings, has_alpha, scoring_signature);
         if !metadata_path.is_file() {
@@ -225,10 +290,8 @@ impl CandidateCache {
             .with_context(|| format!("reading cache metadata {}", metadata_path.display()))?;
         let metadata: CachedCandidateMetadata = serde_json::from_str(&text)
             .with_context(|| format!("parsing cache metadata {}", metadata_path.display()))?;
-        let size_bytes = fs::metadata(artifact)
-            .with_context(|| format!("reading metadata for {}", artifact.display()))?
-            .len();
-        if metadata.size_bytes != size_bytes || metadata.artifact_blake3 != file_hash(artifact)? {
+        if metadata.size_bytes != artifact_size_bytes || metadata.artifact_blake3 != artifact_blake3
+        {
             return Ok(None);
         }
         Ok(Some(metadata))
@@ -423,6 +486,34 @@ fn collect_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn copy_to_temp_and_hash(source: &Path, temp_dir: &Path) -> Result<(u64, String, NamedTempFile)> {
+    let mut input =
+        fs::File::open(source).with_context(|| format!("opening source {}", source.display()))?;
+    let mut temporary = NamedTempFile::new_in(temp_dir)
+        .with_context(|| format!("creating temporary file in {}", temp_dir.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0_u8; 128 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", source.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        temporary
+            .write_all(&buffer[..read])
+            .with_context(|| format!("writing temporary copy of {}", source.display()))?;
+        copied = copied.saturating_add(read as u64);
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary copy of {}", source.display()))?;
+    Ok((copied, hasher.finalize().to_hex().to_string(), temporary))
+}
+
 pub(crate) fn file_hash(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("opening cache artifact {}", path.display()))?;
@@ -602,6 +693,90 @@ mod tests {
         let other = dir.path().join("other.webp");
         fs::write(&other, b"other bytes!!").unwrap();
         assert!(load(&other).is_none());
+    }
+
+    #[test]
+    fn store_and_load_with_hash_return_matching_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(&dir.path().join("cache"));
+        let path = dir.path().join("candidate.webp");
+        fs::write(&path, b"encoded bytes").unwrap();
+        let artifact = EncodedArtifact {
+            codec: Codec::Webp,
+            settings: EncoderSettings::Lossless,
+            path: path.clone(),
+            size_bytes: 13,
+            encode_ms: 0,
+            backend: "test".to_string(),
+            warnings: Vec::new(),
+        };
+        let stored_hash = cache.store_with_hash("source", &artifact, false).unwrap();
+        assert_eq!(stored_hash, file_hash(&path).unwrap());
+
+        let loaded_path = dir.path().join("loaded.webp");
+        let (loaded, loaded_hash) = cache
+            .load_with_hash(
+                "source",
+                Codec::Webp,
+                &artifact.settings,
+                false,
+                &loaded_path,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.size_bytes, 13);
+        assert_eq!(loaded_hash, stored_hash);
+
+        let metadata = CachedCandidateMetadata {
+            size_bytes: 13,
+            artifact_blake3: stored_hash.clone(),
+            decode_ms: None,
+            decode_process_ms: None,
+            decode_io_ms: None,
+            preprocess_ms: None,
+            score_ms: None,
+            quality: QualityScore::lossless(),
+            encoded_backend: None,
+            score_backend: None,
+        };
+        cache
+            .store_metadata(
+                "source",
+                Codec::Webp,
+                &artifact.settings,
+                false,
+                "sig",
+                &metadata,
+            )
+            .unwrap();
+        assert!(
+            cache
+                .load_metadata_with_hash(
+                    "source",
+                    Codec::Webp,
+                    &artifact.settings,
+                    false,
+                    "sig",
+                    13,
+                    &loaded_hash,
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .load_metadata_with_hash(
+                    "source",
+                    Codec::Webp,
+                    &artifact.settings,
+                    false,
+                    "sig",
+                    13,
+                    "wronghash",
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

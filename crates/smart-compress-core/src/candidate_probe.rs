@@ -90,7 +90,14 @@ pub fn check_candidate(
 }
 
 fn has_transparency(image: &DynamicImage) -> bool {
-    image.color().has_alpha() && image.to_rgba16().pixels().any(|pixel| pixel[3] != u16::MAX)
+    match image {
+        DynamicImage::ImageRgba8(buf) => buf.pixels().any(|p| p[3] != u8::MAX),
+        DynamicImage::ImageLumaA8(buf) => buf.pixels().any(|p| p[1] != u8::MAX),
+        DynamicImage::ImageRgba16(buf) => buf.pixels().any(|p| p[3] != u16::MAX),
+        DynamicImage::ImageLumaA16(buf) => buf.pixels().any(|p| p[1] != u16::MAX),
+        DynamicImage::ImageRgba32F(buf) => buf.pixels().any(|p| p[3] < 1.0),
+        _ => false,
+    }
 }
 
 /// The first `PROBE_BYTES` of a file.

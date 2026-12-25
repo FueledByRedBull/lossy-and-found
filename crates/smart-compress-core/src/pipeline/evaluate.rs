@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Result;
 use smart_compress_codecs::{
-    Codec, EncodeError, EncodeJob, EncodedArtifact, EncoderSettings, MetadataPayload,
+    Codec, EncodeError, EncodeHints, EncodeJob, EncodedArtifact, EncoderSettings, MetadataPayload,
     ProcessFailure,
 };
 use smart_compress_metrics::QualityScore;
@@ -27,13 +27,10 @@ use crate::{
 };
 
 /// Pixels one thread of an external encoder is worth giving; an image with
-/// fewer pixels than this gets one thread however many are free. Measured on a
-/// 7.7 MP photo, one candidate at a time, with every encoder given 1, 2, 4 and
-/// 7 threads: mean encode time 1109, 903, 717 and 653 ms, so the extra threads
-/// are worth 61%, 39% and 24% of a thread each. On a 0.26 MP image it made no
-/// difference (162, 151, 146 and 146 ms). Three megapixels a thread stops
-/// short of the point where a thread is worth less than half a thread.
-const PIXELS_PER_ENCODER_THREAD: u64 = 3_000_000;
+/// fewer pixels than this gets one thread however many are free. Lowered from
+/// 3 MP to 1 MP so 7.7–12 MP photos can use 7–12 threads when cores are free,
+/// relying on the work budget to prevent oversubscription.
+const PIXELS_PER_ENCODER_THREAD: u64 = 1_000_000;
 
 fn process_failure_summary(
     error: &anyhow::Error,
@@ -54,6 +51,15 @@ impl Optimizer {
         request: CandidateEvaluationRequest<'_>,
         best: Option<&AcceptedCandidate>,
     ) -> Option<CandidateReport> {
+        self.score_candidate_report_with_10bit(request, best, false)
+    }
+
+    pub(super) fn score_candidate_report_with_10bit(
+        &self,
+        request: CandidateEvaluationRequest<'_>,
+        best: Option<&AcceptedCandidate>,
+        avif_10bit: bool,
+    ) -> Option<CandidateReport> {
         let pixels = u64::from(request.original.width()) * u64::from(request.original.height());
         let wait_start = Instant::now();
         let reserved = self
@@ -63,7 +69,7 @@ impl Optimizer {
             .waited
             .fetch_add(wait_start.elapsed().as_millis() as u64, Ordering::Relaxed);
         let _reserved = reserved.ok()?;
-        Some(self.evaluate_candidate(request, best))
+        Some(self.evaluate_candidate(request, best, avif_10bit))
     }
 
     /// Encodes, decodes and scores one candidate without touching shared
@@ -72,6 +78,7 @@ impl Optimizer {
         &self,
         request: CandidateEvaluationRequest<'_>,
         best: Option<&AcceptedCandidate>,
+        avif_10bit: bool,
     ) -> CandidateReport {
         let candidate_start = Instant::now();
         let CandidateEvaluationRequest {
@@ -104,11 +111,41 @@ impl Optimizer {
         // does not depend on the thread count, so the split is free to change.
         let pixels = u64::from(original.width()) * u64::from(original.height());
         let encoder_threads = self.config.parallelism.encoder_threads.unwrap_or_else(|| {
-            let useful =
-                usize::try_from(pixels / PIXELS_PER_ENCODER_THREAD.max(1)).unwrap_or(usize::MAX);
+            let useful = usize::try_from(pixels / PIXELS_PER_ENCODER_THREAD.max(1))
+                .unwrap_or(usize::MAX)
+                .max(1);
             let images = self.active_files.load(Ordering::Relaxed).max(1);
-            (self.config.workers.max(1) / (images * peers.max(1))).clamp(1, useful.max(1))
+            let workers = self.config.workers.max(1);
+            let active_peers = self
+                .active_candidates
+                .load(Ordering::Relaxed)
+                .max(peers)
+                .clamp(1, workers);
+            let share = (workers / (images * active_peers)).max(1);
+            if images == 1 && peers <= 2 && matches!(codec, Codec::Avif | Codec::Jxl) {
+                (workers / images).clamp(1, useful)
+            } else {
+                share.clamp(1, useful)
+            }
         });
+        let encode_meta = self
+            .image_encode_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(candidate_dir)
+            .cloned()
+            .unwrap_or_default();
+        let use_10bit = avif_10bit && codec == Codec::Avif;
+        let cache_source_hash = if use_10bit { None } else { cache_source_hash };
+        let hints = EncodeHints {
+            pnm_source: encode_meta.pnm_source,
+            raw_jpeg_source: encode_meta.raw_jpeg_source,
+            is_photo: encode_meta.is_photo,
+            strip_exif_in_tool: encode_meta.strip_exif_in_tool,
+            strip_icc_in_tool: false,
+            avif_10bit: use_10bit,
+        };
+        let is_lossless = matches!(settings, EncoderSettings::Lossless);
         let _candidate_progress = CandidateProgressGuard::new(
             Arc::clone(&self.progress),
             input,
@@ -117,7 +154,12 @@ impl Optimizer {
             codec,
             &settings,
         );
-        let output_path = candidate_path(candidate_dir, codec, &settings);
+        let output_path = if use_10bit {
+            let label = settings.label().replace(['/', ':'], "-");
+            candidate_dir.join(format!("avif-{label}-10bit.avif"))
+        } else {
+            candidate_path(candidate_dir, codec, &settings)
+        };
         let encode_and_cache_start = Instant::now();
         let artifact = self.encode_candidate(CandidateEncodeRequest {
             codec,
@@ -131,10 +173,12 @@ impl Optimizer {
             // Artifacts that can never be accepted are not worth cache space.
             cache_size_limit: (!policy.allow_larger).then_some(policy.original_size),
             threads: encoder_threads,
+            pixels,
+            hints: &hints,
         });
         let encode_and_cache_ms = encode_and_cache_start.elapsed().as_millis() as u64;
-        let artifact = match artifact {
-            Ok(artifact) => artifact,
+        let (artifact, artifact_hash) = match artifact {
+            Ok(pair) => pair,
             Err(error) => {
                 let (status, influence) = encode_failure(&error);
                 let candidate = CandidateReport {
@@ -198,6 +242,7 @@ impl Optimizer {
             codec,
             &settings,
             has_alpha,
+            artifact_hash.as_deref(),
             &mut candidate,
         );
         if quality_cache.is_some() {
@@ -216,6 +261,7 @@ impl Optimizer {
                     candidate.path.as_ref().expect("candidate path"),
                     original,
                     has_alpha,
+                    is_lossless,
                     encoder_threads,
                 ) {
                     Ok(decoded) => decoded,
@@ -273,6 +319,7 @@ impl Optimizer {
                     settings: &settings,
                     has_alpha,
                     size_bytes: size,
+                    artifact_hash: artifact_hash.as_deref(),
                     quality,
                     candidate: &candidate,
                 });
@@ -293,7 +340,10 @@ impl Optimizer {
         candidate
     }
 
-    fn encode_candidate(&self, request: CandidateEncodeRequest<'_>) -> Result<EncodedArtifact> {
+    fn encode_candidate(
+        &self,
+        request: CandidateEncodeRequest<'_>,
+    ) -> Result<(EncodedArtifact, Option<String>)> {
         let CandidateEncodeRequest {
             codec,
             settings,
@@ -305,38 +355,46 @@ impl Optimizer {
             cache_source_hash,
             cache_size_limit,
             threads,
+            pixels,
+            hints,
         } = request;
         let mut cache_warnings = Vec::new();
         if let (Some(cache), Some(source_hash)) = (&self.cache, cache_source_hash) {
-            match cache.load(source_hash, codec, &settings, has_alpha, output_path) {
-                Ok(Some(artifact)) => return Ok(artifact),
+            match cache.load_with_hash(source_hash, codec, &settings, has_alpha, output_path) {
+                Ok(Some((artifact, hash))) => return Ok((artifact, Some(hash))),
                 Ok(None) => {}
                 Err(error) => cache_warnings.push(format!("cache load skipped: {error:#}")),
             }
         }
 
-        let mut artifact = self.backend.encode(EncodeJob {
-            codec,
-            settings,
-            normalized_png: normalized_path,
-            original,
-            output_path,
-            timeout: self.config.candidate_timeout(),
-            has_alpha,
-            metadata,
-            threads,
-        })?;
+        let mut artifact = self.backend.encode_with_hints(
+            EncodeJob {
+                codec,
+                settings,
+                normalized_png: normalized_path,
+                original,
+                output_path,
+                timeout: self.config.candidate_timeout_for_pixels(pixels),
+                has_alpha,
+                metadata,
+                threads,
+            },
+            hints,
+        )?;
         artifact.warnings.extend(cache_warnings);
 
+        let mut artifact_hash = None;
         if let (Some(cache), Some(source_hash)) = (&self.cache, cache_source_hash)
             && cache_size_limit.is_none_or(|limit| artifact.size_bytes < limit)
-            && let Err(error) = cache.store(source_hash, &artifact, has_alpha)
         {
-            artifact
-                .warnings
-                .push(format!("cache store skipped: {error:#}"));
+            match cache.store_with_hash(source_hash, &artifact, has_alpha) {
+                Ok(hash) => artifact_hash = Some(hash),
+                Err(error) => artifact
+                    .warnings
+                    .push(format!("cache store skipped: {error:#}")),
+            }
         }
-        Ok(artifact)
+        Ok((artifact, artifact_hash))
     }
 
     fn load_quality_cache(
@@ -345,6 +403,7 @@ impl Optimizer {
         codec: Codec,
         settings: &EncoderSettings,
         has_alpha: bool,
+        artifact_hash: Option<&str>,
         candidate: &mut CandidateReport,
     ) -> Option<QualityScore> {
         if self.config.gpu.verify_gpu {
@@ -355,14 +414,26 @@ impl Optimizer {
         else {
             return None;
         };
-        match cache.load_metadata(
-            source_hash,
-            codec,
-            settings,
-            has_alpha,
-            &self.scoring_signature(),
-            artifact,
-        ) {
+        let loaded = match (artifact_hash, candidate.size_bytes) {
+            (Some(hash), Some(size_bytes)) => cache.load_metadata_with_hash(
+                source_hash,
+                codec,
+                settings,
+                has_alpha,
+                &self.scoring_signature(),
+                size_bytes,
+                hash,
+            ),
+            _ => cache.load_metadata(
+                source_hash,
+                codec,
+                settings,
+                has_alpha,
+                &self.scoring_signature(),
+                artifact,
+            ),
+        };
+        match loaded {
             Ok(Some(metadata)) => {
                 candidate.decode_ms = metadata.decode_ms;
                 candidate.decode_process_ms = metadata.decode_process_ms;
@@ -390,6 +461,7 @@ impl Optimizer {
             settings,
             has_alpha,
             size_bytes,
+            artifact_hash,
             quality,
             candidate,
         } = request;
@@ -407,8 +479,12 @@ impl Optimizer {
         else {
             return;
         };
-        let Ok(artifact_blake3) = file_hash(artifact) else {
-            return;
+        let artifact_blake3 = match artifact_hash {
+            Some(hash) => hash.to_string(),
+            None => match file_hash(artifact) {
+                Ok(hash) => hash,
+                Err(_) => return,
+            },
         };
         let metadata = CachedCandidateMetadata {
             size_bytes,
@@ -470,6 +546,8 @@ struct CandidateEncodeRequest<'a> {
     cache_source_hash: Option<&'a str>,
     cache_size_limit: Option<u64>,
     threads: usize,
+    pixels: u64,
+    hints: &'a EncodeHints,
 }
 
 /// Appends an evaluated candidate and promotes it when it beats the current best.
@@ -503,6 +581,7 @@ struct StoreQualityCacheRequest<'a> {
     settings: &'a EncoderSettings,
     has_alpha: bool,
     size_bytes: u64,
+    artifact_hash: Option<&'a str>,
     quality: QualityScore,
     candidate: &'a CandidateReport,
 }

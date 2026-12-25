@@ -149,9 +149,9 @@ command line overrides the same setting in a
 | `--preset strict\|balanced\|aggressive` | `balanced` | How demanding the quality floor is; see [Targets and presets](#targets-and-presets). |
 | `--min-quality SCORE` | from the preset | Lowest score, 0 to 100, a candidate may have, on the scale of the metric in use. Replaces the preset's floor. A `--preset` given on the command line also replaces a `min_quality` from a configuration file. |
 | `--quality-slack POINTS` | `0` | Points a score may fall short of the floor and still pass. |
-| `--metric auto\|ssimulacra2\|ssimulacra2-inprocess\|builtin` | `auto` | The score that decides; see [Quality scoring](#quality-scoring). `ssimulacra2-inprocess` computes the SSIMULACRA2 score inside the program, needs no `ssimulacra2` tool, and is not the choice of `auto`. |
+| `--metric auto\|ssimulacra2\|ssimulacra2-inprocess\|builtin` | `auto` | The score that decides; see [Quality scoring](#quality-scoring). `auto` uses GPU SSIMULACRA2 when a GPU is available and falls back to in-process CPU `fast-ssim2` (no external `ssimulacra2` binary needed). `ssimulacra2` forces the external tool. |
 | `--speed fast\|balanced\|exhaustive` | `balanced` | How many settings are tried per format; see [How the search works](#how-the-search-works). |
-| `--search staged\|predicted` | `staged` | Experimental. `predicted` starts each lossy format at a quality estimated from the quality floor, then searches the range that the start's measured error allows, in fewer rounds than the coarse grid of `staged`. It applies to photographs, with `--speed balanced` or `exhaustive`, SSIMULACRA2 scoring and candidates evaluated in parallel; any other image, and a format whose measurements do not fit the estimate, is searched as `staged`. |
+| `--search adaptive\|staged\|predicted` | `adaptive` | How the quality floor is searched. `adaptive` (default) runs all formats concurrently without round barriers using log-gap and PCHIP interpolation, live monotonicity abort, and selective high-effort polish. `staged` runs a coarse quality grid followed by refinement rounds. `predicted` estimates a starting quality for photographs scored with SSIMULACRA2 (falling back to `staged` elsewhere). |
 | `--allow-larger[=BOOL]` | false | Accept an output larger than the original. |
 
 ### Formats
@@ -182,21 +182,22 @@ max-compat`) is rejected with a message that names the conflict.
 | Option | Default | Meaning |
 |---|---|---|
 | `--workers N` | logical processors | Images and candidates worked on at once, clamped to 1 through 256. A cap on the threads of work for the whole run; see [Workers, memory and backpressure](#workers-memory-and-backpressure). |
-| `--candidate-timeout-seconds N` | 30 (`fast`), 120 (`balanced`), 300 (`exhaustive`) | Longest an encoder, decoder or metric process may run. |
+| `--candidate-timeout-seconds N` | 30 (`fast`), 120 (`balanced`), 300 (`exhaustive`) | Base limit for how long an encoder, decoder or metric process may run. For images above 16 MP, timeouts scale up automatically with pixel count. |
 | `--max-image-time-seconds N` | none | Stop searching an image after this long and keep the best result found. |
 | `--max-candidate-attempts N` | none | Most candidates tried for one image. Skipped candidates do not count. |
 | `--max-temp-bytes N` | none | Most temporary-file space one image may use; with it, the candidates of an image run one at a time. |
 | `--max-run-temp-bytes N` | none | Soft limit on the temporary files of the whole run: work waits for room above three quarters of it. |
-| `--max-memory-bytes N` | two thirds of physical memory | Memory the run plans on using, shared between images, candidates and `ssimulacra2` processes. |
-| `--max-pixels N` | 100,000,000 | Largest image accepted, in pixels (width times height). |
+| `--max-memory-bytes N` | two thirds of physical memory | Memory the run plans on using, shared between images, candidates and metric work. |
+| `--max-pixels N` | 250,000,000 | Largest image accepted, in pixels (width times height). |
 | `--max-input-bytes N` | 2 GiB | Largest input file accepted. Applies to the inputs you name, not to the program's own temporary files. |
 | `--max-width N`, `--max-height N` | 100,000 | Largest dimensions accepted. |
 | `--max-decoded-bytes N` | 2 GiB | Most memory the decoded image may take. |
 | `--max-metadata-bytes N` | 16 MiB | Most metadata (EXIF, XMP, colour profile) an image may carry. |
 | `--max-bits-per-pixel N` | 64 | Most bits per pixel a source may have. |
 
-An image over a limit is refused before its pixels are allocated. A 199.8
-megapixel photo, for example, needs `--max-pixels 200000000`.
+An image over a limit is refused before its pixels are allocated. The 250 MP
+default covers 200 MP camera photos without extra flags; raise `--max-pixels`
+only for larger panoramas within what your memory allows.
 
 ### Cache
 
@@ -268,34 +269,34 @@ Targets decide which formats may be tried:
 | `max-compat` | Only JPEG and PNG, the formats every program opens. |
 
 A format is skipped, with the reason in the report, when it cannot represent the
-image (for example JPEG for an image with transparency under `--alpha preserve`)
-or when its tools are not installed.
+image (for example JPEG for an image with transparency under `--alpha preserve`),
+when the image exceeds a format's dimension limit (WebP caps at 16,383 px per
+side and JPEG at 65,535 px), or when its tools are not installed.
 
 ## Quality scoring
 
 A candidate is accepted when its score plus `--quality-slack` reaches the floor.
 `--metric` picks the score:
 
-- `auto` (default): SSIMULACRA2 when the `ssimulacra2` tool is found, otherwise
-  the built-in score.
-- `ssimulacra2`: SSIMULACRA2, failing the image if the tool is missing. It was
-  designed to track human opinion scores. Its bands are 90 visually lossless, 80
-  no visible difference side by side at full size, 70 high quality, 50 medium.
-- `ssimulacra2-inprocess` (experimental): the same metric computed inside the
-  program by the `fast-ssim2` crate, with the original prepared once per image.
-  It needs no tool, scores a candidate two to five times faster and uses less
-  memory. On 545 candidates from real runs its scores were within 0.32 points
-  of the tool's (0.01 on average) and every winner was the same file, but on
-  synthetic test images differences of up to 1.2 points were measured and are
-  not yet explained, so `auto` does not choose it.
+- `auto` (default): SSIMULACRA2 computed in-process on the GPU (`wgpu` compute
+  shaders) when a hardware GPU is available and `--cpu-only` is not set,
+  falling back automatically to in-process CPU SSIMULACRA2 (`fast-ssim2`). No
+  external `ssimulacra2` binary is needed, and the built-in PSNR/edge pass is
+  skipped unless `--verify-gpu` is active.
+- `ssimulacra2`: SSIMULACRA2 computed by the external `ssimulacra2` tool on the
+  CPU, failing the image if the tool is missing. Its bands are 90 visually
+  lossless, 80 no visible difference side by side at full size, 70 high
+  quality, 50 medium.
+- `ssimulacra2-inprocess`: forces in-process CPU SSIMULACRA2 (`fast-ssim2`),
+  with the original prepared once per image and no external tool needed.
 - `builtin`: the built-in score, the lowest of an RGB agreement (twice the PSNR
   over the colour channels, capped at 100), an edge agreement of the same kind
   and, for images with transparency, an alpha agreement and a composite
-  agreement. It is faster and can run on the GPU, but PSNR ranks codecs
-  differently from human viewers (on two phone photos, a JPEG and an AVIF with
-  the same SSIMULACRA2 score were 19 points apart on it; see
-  [benchmarking](benchmarking.md#other-findings)), so use it only when the tool is
-  unavailable. The report fields `rgb` and `edge` hold its two main components.
+  agreement. It runs on GPU or CPU, but PSNR ranks codecs differently from
+  human viewers (on two phone photos, a JPEG and an AVIF with the same
+  SSIMULACRA2 score were 19 points apart on it; see
+  [benchmarking](benchmarking.md#other-findings)). The report fields `rgb` and
+  `edge` hold its two main components.
 
 Preset floors follow the metric (table above). The built-in floors were set to
 where the same candidates passed on a small number of photos; treat them as
@@ -416,18 +417,30 @@ sharply textured greyscale photograph can be labelled `screenshot`.
 
 ## How the search works
 
-Planned candidates for an image are evaluated concurrently, in the stages below,
-bounded by `--workers` and by the memory the image needs; decisions still run in
-plan order. Setting either temporary-disk budget (`--max-temp-bytes`,
-`--max-run-temp-bytes`) makes the candidates of one image run one at a time
-(other images still run in parallel). Images too large for more than one
-candidate at a time in the memory limit are also evaluated one at a time; that
-path walks each format from its lowest quality upward and stops the format once a
-quality passes, is dominated, or is already too large, since higher qualities
-only produce larger files. With the cache enabled, candidates that are not
-smaller than the original are not stored.
+By default (`--search adaptive`), all planned formats for an image run
+concurrently without round barriers, updating a shared best passing candidate
+(`live_best`) as soon as any format finds a smaller winner. Each lossy format
+brackets its quality crossing using log-gap (`ln(100 - s)`) and Fritsch-Carlson
+PCHIP monotone cubic interpolation, narrows dominated upper brackets by
+bisection, and stops early when monotonicity shows it can no longer beat the
+current best. For JPEG photos larger than 2 MP, lossless WebP, AVIF, and PNG
+are gated by a 768x768 crop probe instead of a full-frame lossless WebP encode
+(while preserving JPEG XL lossless JPEG transcoding). Images larger than 16 MP
+first warm-start each lossy codec on a 768x768 tile mosaic so full-resolution
+encoding starts near the crossing. After probing, competitive formats run a
+selective high-effort final polish (including 10-bit AVIF `-d 10` on opaque
+8-bit photos in `balanced` and `exhaustive` speed modes, unless `--gpu-required`
+is set). Final winner selection is replayed deterministically from the recorded
+candidates.
 
-The search runs in passes. The coarse pass encodes a few qualities per format
+Setting `--search staged` selects the older round-based grid search, and
+`--search predicted` selects the preset-fitted starting grid for photos.
+Setting either temporary-disk budget (`--max-temp-bytes`, `--max-run-temp-bytes`)
+or `--verbose`, or processing an image too large for more than one candidate at
+a time in the memory limit, evaluates candidates serially. With the cache
+enabled, candidates that are not smaller than the original are not stored.
+
+In `staged` mode, the search runs in passes. The coarse pass encodes a few qualities per format
 (`fast`: 88, 70; `balanced`: 92, 78, 60; `exhaustive`: 96, 88, 80, 70, 60, 48).
 AVIF, the slowest encoder, runs this pass at a cheaper effort (`avifenc --speed`
 8 for `balanced`, 6 for `exhaustive`); the other formats use their final effort.
@@ -490,15 +503,23 @@ would have won.
 
 PNG candidates are the built-in encoder, optionally re-packed by `oxipng`, plus
 `pngquant` palette candidates, which are scored like any lossy candidate. Both
-tools are skipped when metadata has to be preserved. JPEG candidates use `cjpegli`
-when it is installed and no EXIF has to be written; the ICC profile is carried
-over. If `cjpegli` rejects an input (for example one with a damaged profile) the
-built-in encoder is used and the candidate records the reason as a warning. JPEG
-XL "lossless" candidates are encoded with distance 0.
+tools are skipped when metadata has to be preserved. JPEG candidates use
+`cjpegli` with uncompressed PNM input when `cjpegli` is installed and no EXIF
+has to be written (using `--chroma_subsampling=420` for photographs below
+quality 90); the ICC profile is carried over. If `cjpegli` rejects an input
+(for example one with a damaged profile) the built-in encoder is used and the
+candidate records the reason as a warning. Lossy colour AVIF candidates pass
+`-y 420` (and greyscale candidates `-y 400`) to `avifenc`; `balanced` and
+`exhaustive` runs also try a 10-bit (`-d 10`) AVIF polish on opaque 8-bit
+photos. JPEG XL lossless candidates use distance 0 and enable
+`--lossless_jpeg=1` when the source is an unmodified JPEG whose ICC and EXIF
+policy allows direct transcoding (stripping EXIF, XMP, and JUMBF when
+`--metadata` drops metadata).
 
-JPEG XL candidates are decoded to an uncompressed PAM file and read directly;
-AVIF candidates are decoded to an uncompressed PNG, the only lossless format
-`avifdec` writes, which is deleted as soon as its pixels are loaded. Before a
+JPEG XL candidates are decoded to an uncompressed PAM file and read directly.
+Lossy opaque AVIF candidates are decoded to Y4M and read directly without PNG
+compression; lossless and alpha AVIF candidates still decode through an
+uncompressed PNG, which is deleted as soon as its pixels are loaded. Before a
 decoder runs, the candidate's header is read in-process from the first 64 KiB of
 the file: the AVIF boxes, the JPEG XL size header and image metadata, and the
 image header for JPEG, PNG and WebP. A candidate whose size, frame count or alpha
@@ -511,24 +532,27 @@ cannot be read, or whose boxes lie beyond those 64 KiB, is left to the decoder.
 `--workers N` (default: the number of logical processors) is a budget of N
 threads of work for the whole run, and nothing runs more threads than that at any
 moment. An external encoder, decoder or metric takes as many units as the threads
-it is told to use; in-process encoding, decoding and the built-in CPU metric take
-the units they use; a GPU submission takes one. Work that does not fit waits its
-turn, oldest request first, and a request larger than the whole budget runs
-alone. Images are processed by up to N file workers, which hold nothing while
-they wait, and their candidates run on N threads of their own. An encoder gets at
-most one thread per 3 megapixels of the image, and no more than its share of N,
-so small images are not slowed by threads that only wait on each other.
+it is told to use; in-process encoding, decoding and CPU scoring take the units
+they use; a GPU submission takes one. Work that does not fit waits its turn,
+with bounded backfill so smaller tasks are not blocked indefinitely behind one
+large request, and a request larger than the whole budget runs alone. Images are
+processed by up to N file workers, which hold nothing while they wait, and their
+candidates run on N threads of their own. An encoder gets at most one thread per
+megapixel of the image, and no more than its share of N, so tiny images are not
+slowed by thread contention.
 
 Memory is planned the same way. The run plans on two thirds of the physical
 memory, or `--max-memory-bytes` (`max_memory_bytes` under `[performance]` in the
 configuration file), and splits it three eighths for images, three eighths for
-candidates and a quarter for the external `ssimulacra2` processes. Before an
-image is decoded it reserves about 114 bytes per pixel, held until its report is
-done; each candidate reserves about 45 bytes per pixel while it runs; each
-`ssimulacra2` process reserves about 150 bytes per pixel. For a 12 megapixel
-photo that is about 1.4 GB for the image, 0.54 GB per candidate in flight and
-1.8 GB per `ssimulacra2` process. The figures are fitted to the peak working set
-of the whole process tree and documented in
+candidates and a quarter for metric work. Up to 16 MP, an image reserves 114
+bytes per pixel (16 B/px full-resolution plus 98 B/px metric-resolution), each
+candidate reserves 45 bytes per pixel (12 B/px full-resolution plus 33 B/px
+metric-resolution), GPU SSIMULACRA2 reserves 8 bytes per metric pixel on host
+RAM, in-process CPU SSIMULACRA2 reserves 48 B/px for the reference plus 96 B/px
+per active comparison, and external `ssimulacra2` processes reserve 150 bytes
+per metric pixel. Above 16 MP, scoring operates on the 9.44 MP (3072x3072)
+mosaic, so only the full-resolution share scales with total pixels (about
+4.1 GB per 200 MP image). The figures are documented in
 `crates/smart-compress-core/src/memory.rs`.
 
 When a reservation does not fit in its share, the work waits for earlier work to
@@ -654,20 +678,23 @@ shared writable folders.
 
 ## GPU
 
-GPU scoring is on by default and uses `wgpu`. It computes the built-in score only;
-SSIMULACRA2 always runs on the CPU in its own process, so with SSIMULACRA2
-deciding, the GPU affects only a small part of the run (see
-[benchmarking](benchmarking.md)). The adapter is chosen once per run: the best
+GPU scoring is on by default and uses `wgpu` compute shaders (native Vulkan,
+Direct3D 12, or Metal backends). Under `--metric auto` (the default), the GPU
+runs the full 6-scale SSIMULACRA2.1 computation with the original image's
+reference pyramid resident in VRAM; under `--metric builtin`, it computes the
+built-in RGB/edge/alpha score. The adapter is chosen once per run: the best
 hardware GPU, or the one selected by `--gpu-adapter-name`, `--gpu-adapter-vendor`
 or `--gpu-adapter-device`. A software adapter (such as Windows' Basic Render
 Driver) is used only when named explicitly; otherwise scoring runs on the CPU and
 the report says the GPU is unavailable. The report names the adapter the compute
 device was created from.
 
-If no adapter can be created, the run continues on the CPU and the report says
-why; `--gpu-required` turns any such fallback, at any stage, into a failure.
-`--cpu-only` disables the GPU, and `--verify-gpu` scores each candidate on both
-and records the per-component differences.
+If no adapter can be created, or a candidate cannot run on the GPU (for example
+a 10-bit AVIF polish candidate), scoring falls back to in-process CPU
+`fast-ssim2`. `--gpu-required` turns GPU unavailability into a failure and
+skips CPU-only polish passes. `--cpu-only` disables the GPU, and `--verify-gpu`
+scores each candidate on both CPU and GPU and records the per-component
+differences.
 
 GPU preprocessing of the original (`prefer_gpu_preprocess`) is experimental and
 off by default. It applies only to images above 16 megapixels and is reachable
@@ -702,17 +729,19 @@ optional tools" with an install hint.
 | `cjpegli` | JPEG candidates | The built-in JPEG encoder is used |
 | `oxipng` | Re-packing PNG candidates | PNG candidates are not re-packed |
 | `pngquant` | Palette PNG candidates | No palette candidates |
-| `ssimulacra2` | The deciding score | The built-in score decides, with lower floors |
+| `ssimulacra2` | External CPU SSIMULACRA2 when `--metric ssimulacra2` is requested | `--metric auto` still computes SSIMULACRA2 in-process on GPU or CPU |
 
 ## Control panel
 
-`smart-compress-app.exe` (double-click), or `gui.cmd` in the repository root, opens
-the panel in its own window and exits when the window closes. It starts
-`smart-compress --gui --gui-window`, so `smart-compress.exe` must sit next to it.
-The window is Microsoft Edge in app mode, started from its installed path, with
-the default browser as the fallback. `smart-compress --gui` serves the same page
-to the default browser and stops with Ctrl+C. Arguments given to
-`smart-compress-app.exe` are passed on, for example `--gui-port 9000`.
+`smart-compress-app.exe` (double-click), or `gui.cmd` in the repository root
+(which checks `dist\smart-compress-app.exe` first, then `target\release`, then
+builds from source), opens the panel in its own window and exits when the
+window closes. It starts `smart-compress --gui --gui-window`, so
+`smart-compress.exe` must sit next to it. The window is Microsoft Edge in app
+mode, started from its installed path, with the default browser as the fallback.
+`smart-compress --gui` serves the same page to the default browser and stops
+with Ctrl+C. Arguments given to `smart-compress-app.exe` are passed on, for
+example `--gui-port 9000`.
 
 The panel listens on `127.0.0.1` only, on port 7878 or the next free one (up to
 20 further), or from `--gui-port`. Every request needs the session's random token
@@ -722,16 +751,16 @@ at most 16 connections are served at once. The page is compiled into the
 executable and drives the same argument parser and optimizer as the command line,
 in the same process: every setting maps to a flag, and the "Equivalent command"
 section shows the exact invocation. The server reads image files only for
-previews.
+previews (downscaled thumbnails and chunked original/result comparison streams).
 
-Images are added by dropping them on the window, through native file dialogs, or
-by pasting paths; folders always include their subfolders. Network (UNC) and
-device paths are refused: use a drive letter. A dropped file is copied to a
-temporary folder that belongs to that panel instance and is removed when it
-exits (browsers hide the original path), so its result goes to
-`Downloads\smart-compress` in the user profile unless an output folder is chosen.
-One run executes at a time. Cancel stops running encoders and writes nothing for
-unfinished images.
+Images are added by dropping them on the window (streamed straight to disk),
+through native file dialogs, or by pasting paths; folders always include their
+subfolders. Network (UNC) and device paths are refused: use a drive letter. A
+dropped file is copied to a temporary folder that belongs to that panel instance
+and is removed when it exits (browsers hide the original path), so its result
+goes to `Downloads\smart-compress` in the user profile unless an output folder
+is chosen. One run executes at a time. Cancel stops running encoders and writes
+nothing for unfinished images.
 
 ## Configuration file
 
@@ -757,13 +786,13 @@ metadata = "safe"            # keep | safe | strip
 alpha = "preserve"           # preserve | flatten | auto
 background = "#ffffff"       # used only when alpha = "flatten"
 speed = "balanced"           # fast | balanced | exhaustive
-search = "staged"            # staged | predicted (experimental)
+search = "adaptive"          # adaptive | staged | predicted
 overwrite = false            # true replaces existing outputs
 protect_inputs = true
 # out_dir = "optimized"
 recursive = false
 allow_larger = false
-max_pixels = 100000000
+max_pixels = 250000000
 max_input_bytes = 2147483648
 max_width = 100000
 max_height = 100000
@@ -804,7 +833,7 @@ enabled = false
 # max_age_days = 30
 
 [metrics]
-primary = "auto"             # auto | ssimulacra2 | builtin
+primary = "auto"             # auto | ssimulacra2 | ssimulacra2-inprocess | builtin
 ```
 
 ## Platform notes
@@ -818,8 +847,9 @@ know what changes:
   folders it searches under `tools` are the layouts of the Windows packages.
 - Killing a timed-out or cancelled encoder's whole process tree, and the Ctrl+C
   handler that cancels a run cleanly, are Windows-only.
-- Physical memory is read only on Windows. Elsewhere the memory limit is a fixed
-  8 GiB unless `--max-memory-bytes` is given.
+- Physical memory is read on Windows (`GlobalMemoryStatusEx`), Linux
+  (`/proc/meminfo`), and macOS (`sysctl`). Elsewhere the memory limit defaults
+  to 8 GiB unless `--max-memory-bytes` is given.
 - The control panel's window mode, native file dialogs, "open folder" and the
   `Downloads` default for dropped files are Windows-only. Elsewhere the server
   starts and prints its address but does not open a browser; paste paths instead

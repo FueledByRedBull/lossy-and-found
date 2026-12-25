@@ -21,8 +21,8 @@ use super::{
     predict::{Outcome, Step, Track, predicted_quality, readings},
     score::{RemoveOnDrop, bounded_metric_image, write_metric_png},
     search::{
-        Inversion, InversionKind, coarse_followup, held_back_to_run, inversions, neighbour_probes,
-        quality_bracket,
+        BracketEnd, Inversion, InversionKind, coarse_followup, held_back_to_run, inversions,
+        log_gap, neighbour_probes, pchip_or_log_gap_crossing, quality_bracket,
     },
 };
 use crate::{
@@ -117,13 +117,14 @@ fn quality_bracket_finds_lowest_accepted_and_nearest_rejected() {
     assert!(bracket.seen.contains(&68));
     assert!(bracket.seen.contains(&74));
 
-    // Scores of 76 at q68 and 82 at q74 cross a floor of 80 two thirds
-    // of the way up; sizes interpolate geometrically.
+    // Scores of 76 at q68 and 82 at q74 interpolate in log-gap ln(100 - s)
+    // space slightly below linear 72.0; sizes interpolate geometrically.
     bracket.low.score = Some(76.0);
     bracket.high.score = Some(82.0);
     bracket.low.size = Some(1_000);
     bracket.high.size = Some(4_000);
-    assert!((bracket.crossing(80.0) - 72.0).abs() < 0.01);
+    let expected = 68.0 + 6.0 * (log_gap(80.0) - log_gap(76.0)) / (log_gap(82.0) - log_gap(76.0));
+    assert!((bracket.crossing(80.0) - expected).abs() < 0.01);
     assert!((bracket.estimated_size(71.0).unwrap() - 2_000.0).abs() < 1.0);
     bracket.low.score = None;
     assert_eq!(bracket.crossing(80.0), 71.0);
@@ -299,6 +300,7 @@ fn a_finished_image_has_completed_every_candidate_it_counts() {
             inputs: vec![input.clone()],
             out_dir: Some(dir.path().join(label)),
             formats: CodecSelection::new([Codec::Jpeg]),
+            search: crate::SearchMode::Staged,
             allow_larger: true,
             min_quality: Some(0.0),
             workers: 2,
@@ -408,6 +410,7 @@ fn lossless_encoders_are_gated_on_webp_for_jpeg_sources_only() {
             inputs: vec![input.to_path_buf()],
             out_dir: Some(dir.path().join(label)),
             formats: CodecSelection::new(formats.iter().copied()),
+            search: crate::SearchMode::Staged,
             workers: 4,
             gpu: crate::config::GpuConfig {
                 enabled: false,
@@ -1081,7 +1084,7 @@ fn a_lowered_input_limit_does_not_apply_to_the_pipelines_own_files() {
     assert_eq!(optimizer.pipeline_decode_limits().max_input_bytes, u64::MAX);
     assert_eq!(optimizer.image_decode_limits().max_input_bytes, 10);
     let decoded = optimizer
-        .decode_candidate(Codec::Png, &candidate, &original, false, 1)
+        .decode_candidate(Codec::Png, &candidate, &original, false, false, 1)
         .unwrap();
     assert_eq!(decoded.image.dimensions(), (64, 64));
     // A user's input of that size is still refused.
@@ -1275,6 +1278,7 @@ fn staged_search_skips_what_the_middle_quality_rules_out() {
             inputs: vec![input.clone()],
             out_dir: Some(dir.path().join(format!("out-{min_quality}"))),
             formats: CodecSelection::new([Codec::Jpeg]),
+            search: crate::SearchMode::Staged,
             allow_larger: true,
             min_quality: Some(min_quality),
             workers: 2,
@@ -1389,7 +1393,7 @@ fn a_candidate_of_the_wrong_size_is_rejected_before_any_decoder_runs() {
     let original = DynamicImage::ImageRgb8(RgbImage::new(64, 48));
 
     let error = Optimizer::new(CliConfig::default())
-        .decode_candidate(Codec::Jxl, &path, &original, false, 1)
+        .decode_candidate(Codec::Jxl, &path, &original, false, false, 1)
         .err()
         .expect("the size mismatch must fail the candidate");
 
@@ -1924,7 +1928,7 @@ fn an_avif_header_beyond_the_limits_never_reaches_the_decoder_tool() {
         (
             50_000,
             50_000,
-            "image has 2500000000 pixels, exceeding the configured 100000000 pixel limit",
+            "image has 2500000000 pixels, exceeding the configured 250000000 pixel limit",
         ),
         (
             100_001,
@@ -1981,9 +1985,13 @@ fn gpu_required_reports_late_metric_failure() {
     let image = &summary.report.reports[0];
     assert!(
         image
-            .candidates
+            .errors
             .iter()
-            .any(|candidate| format!("{:?}", candidate.status).contains("GPU is required")),
+            .any(|error| error.contains("GPU is required"))
+            || image
+                .candidates
+                .iter()
+                .any(|candidate| format!("{:?}", candidate.status).contains("GPU is required")),
         "{:?} {:?}",
         image.errors,
         image
@@ -2099,6 +2107,7 @@ fn an_image_larger_than_the_memory_limit_runs_alone_and_completes() {
                 inputs: inputs.clone(),
                 out_dir: Some(dir.path().join(label)),
                 formats: CodecSelection::new([Codec::Jpeg]),
+                search: crate::SearchMode::Staged,
                 allow_larger: true,
                 min_quality: Some(0.0),
                 workers: 4,
@@ -2533,4 +2542,302 @@ fn the_predicted_search_starts_from_one_quality_and_ends_beside_a_failing_one() 
     );
     let size = |report: &ImageReport| report.candidates[report.winner_index.unwrap()].size_bytes;
     assert!(size(&predicted) <= size(&staged));
+}
+
+#[test]
+fn pchip_and_log_gap_stay_monotone_and_inside_bracket() {
+    // Steeply curved (quality, score) points where a plain cubic spline would
+    // overshoot; Fritsch–Carlson PCHIP must remain strictly monotone and stay
+    // inside [low.quality, high.quality].
+    let points = vec![(40, 50.0), (60, 72.0), (70, 75.0), (88, 92.0)];
+    let low = BracketEnd {
+        quality: 70,
+        score: Some(75.0),
+        size: Some(10_000),
+    };
+    let high = BracketEnd {
+        quality: 88,
+        score: Some(92.0),
+        size: Some(30_000),
+    };
+    let mut prev = 0.0_f32;
+    for floor in [75.5_f32, 78.0, 80.0, 83.0, 86.0, 89.0, 91.5] {
+        let q = pchip_or_log_gap_crossing(&points, low, high, floor);
+        assert!(
+            (70.0..=88.0).contains(&q),
+            "floor {floor} escaped bracket: {q}"
+        );
+        assert!(q >= prev, "non-monotone at floor {floor}: {q} < {prev}");
+        prev = q;
+    }
+
+    // 2-point log-gap interpolation matches exact ln(100 - s) math.
+    let two_points = vec![(60, 70.0), (80, 90.0)];
+    let l2 = BracketEnd {
+        quality: 60,
+        score: Some(70.0),
+        size: None,
+    };
+    let h2 = BracketEnd {
+        quality: 80,
+        score: Some(90.0),
+        size: None,
+    };
+    let expected = 60.0 + 20.0 * (log_gap(80.0) - log_gap(70.0)) / (log_gap(90.0) - log_gap(70.0));
+    let actual = pchip_or_log_gap_crossing(&two_points, l2, h2, 80.0);
+    assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+
+    // Unscored oversize high never steps backwards below low.
+    let high_unscored = BracketEnd {
+        quality: 85,
+        score: None,
+        size: Some(99_000),
+    };
+    let q_unscored = pchip_or_log_gap_crossing(&[(60, 70.0), (70, 75.0)], low, high_unscored, 80.0);
+    assert!((70.0..=85.0).contains(&q_unscored), "{q_unscored}");
+
+    // Non-monotone points fall back safely to log-gap inside [low, high].
+    let noisy = vec![(60, 76.0), (65, 72.0), (70, 75.0), (88, 92.0)];
+    let q_noisy = pchip_or_log_gap_crossing(&noisy, low, high, 80.0);
+    assert!((70.0..=88.0).contains(&q_noisy), "{q_noisy}");
+}
+
+#[test]
+fn oversized_webp_dimensions_are_gracefully_skipped_not_failed() {
+    let make_probe = |width: u32, height: u32, format: &str| ImageProbe {
+        path: String::new(),
+        format: Some(format.to_string()),
+        width,
+        height,
+        pixels: u64::from(width) * u64::from(height),
+        color_type: "Rgb8".to_string(),
+        original_color_type: "Rgb8".to_string(),
+        has_alpha: false,
+        metadata_size: 0,
+        icc_profile_size: None,
+        unique_color_ratio: 0.5,
+        edge_density: 0.2,
+        flat_region_ratio: 0.1,
+        alpha_coverage: 0.0,
+        orientation_applied: false,
+        content_class: ContentClass::Photo,
+    };
+
+    for (w, h) in [(16_384, 12_288), (18_856, 10_606)] {
+        let probe = make_probe(w, h, "Jpeg");
+        let optimizer = Optimizer::new(CliConfig {
+            formats: CodecSelection::new([Codec::Webp, Codec::Jpeg, Codec::Avif, Codec::Jxl]),
+            gpu: cpu_only(),
+            ..CliConfig::default()
+        });
+        let plan = optimizer.plan_candidates(&probe, None);
+        assert!(
+            plan.iter().all(|(codec, _)| *codec != Codec::Webp),
+            "WebP must be omitted for {w}x{h}: {plan:?}"
+        );
+        let webp_only = Optimizer::new(CliConfig {
+            formats: CodecSelection::new([Codec::Webp]),
+            gpu: cpu_only(),
+            ..CliConfig::default()
+        });
+        assert!(webp_only.plan_candidates(&probe, None).is_empty());
+        let reason = webp_only.unplanned_reasons(&probe);
+        assert!(reason.contains("16383 px per side"), "{reason}");
+        assert!(reason.contains(&format!("{w}x{h}")), "{reason}");
+
+        // Large opaque JPEG (>50 MP) skips PNG/WebP/AVIF lossless but keeps
+        // JXL lossless for fast `--lossless_jpeg=1` transcoding.
+        if optimizer.backend.tools().available_for(Codec::Jxl) {
+            assert!(
+                plan.iter()
+                    .any(|(c, s)| *c == Codec::Jxl && *s == EncoderSettings::Lossless),
+                "JXL lossless should stay planned on large opaque JPEG {w}x{h}"
+            );
+        }
+        assert!(
+            plan.iter()
+                .all(|(c, s)| !(*c == Codec::Avif && *s == EncoderSettings::Lossless)),
+            "AVIF lossless should be skipped on large non-archive {w}x{h}"
+        );
+    }
+
+    // Large non-archive PNG (>50 MP) skips PNG lossless and palette passes.
+    let large_png = make_probe(8_000, 7_000, "Png");
+    let optimizer = Optimizer::new(CliConfig {
+        formats: CodecSelection::new([Codec::Png, Codec::Webp, Codec::Avif]),
+        target: TargetPolicy::Web,
+        gpu: cpu_only(),
+        ..CliConfig::default()
+    });
+    let plan = optimizer.plan_candidates(&large_png, None);
+    assert!(
+        plan.iter().all(|(c, _)| *c != Codec::Png),
+        "PNG lossless & palette must be skipped on >50MP non-archive PNG: {plan:?}"
+    );
+    assert!(
+        plan.iter().all(|(_, s)| *s != EncoderSettings::Lossless),
+        "lossless candidates must be skipped on >50MP non-archive PNG: {plan:?}"
+    );
+}
+
+#[test]
+fn lossless_crop_gate_skips_infeasible_lossless_on_large_photo_without_skipping_jxl_jpeg_transcode()
+{
+    let ceiling = Some(1_000_000_u64);
+    // Projected > 3x ceiling (3_000_001 > 3_000_000): skips pixel-lossless
+    // encoders, preserves JXL lossless when a raw JPEG source is available.
+    assert!(adaptive::crop_gate_skips(
+        3_000_001.0,
+        ceiling,
+        Codec::Webp,
+        true
+    ));
+    assert!(adaptive::crop_gate_skips(
+        3_000_001.0,
+        ceiling,
+        Codec::Png,
+        true
+    ));
+    assert!(adaptive::crop_gate_skips(
+        3_000_001.0,
+        ceiling,
+        Codec::Avif,
+        true
+    ));
+    assert!(adaptive::crop_gate_skips(
+        3_000_001.0,
+        ceiling,
+        Codec::Jxl,
+        false
+    ));
+    assert!(
+        !adaptive::crop_gate_skips(3_000_001.0, ceiling, Codec::Jxl, true),
+        "JXL lossless JPEG transcode must never be skipped by crop gate"
+    );
+
+    // Projected <= 3x ceiling never skips.
+    assert!(!adaptive::crop_gate_skips(
+        3_000_000.0,
+        ceiling,
+        Codec::Webp,
+        false
+    ));
+    assert!(!adaptive::crop_gate_skips(
+        9_999_999.0,
+        None,
+        Codec::Png,
+        false
+    ));
+
+    // Mosaic builder extracts 3x3 256x256 = 768x768 from large photos and
+    // leaves small images unchanged.
+    let large = DynamicImage::ImageRgb8(RgbImage::from_pixel(2_400, 1_600, Rgb([12, 34, 56])));
+    let mosaic = adaptive::build_crop_mosaic(&large, 3, 256);
+    assert_eq!((mosaic.width(), mosaic.height()), (768, 768));
+
+    let small = DynamicImage::ImageRgb8(RgbImage::from_pixel(128, 96, Rgb([12, 34, 56])));
+    let kept = adaptive::build_crop_mosaic(&small, 3, 256);
+    assert_eq!((kept.width(), kept.height()), (128, 96));
+}
+
+#[test]
+fn adaptive_search_finds_passing_winner_and_beats_or_matches_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut noise = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 28) as u32
+    };
+    RgbImage::from_fn(192, 192, |x, y| {
+        Rgb([
+            (x + noise()) as u8,
+            (y + noise()) as u8,
+            ((x + y) / 2 + noise()) as u8,
+        ])
+    })
+    .save_with_format(&source, image::ImageFormat::Png)
+    .unwrap();
+
+    let run = |label: &str, search: crate::SearchMode| {
+        let mut summary = Optimizer::new(CliConfig {
+            inputs: vec![source.clone()],
+            out_dir: Some(dir.path().join(label)),
+            formats: CodecSelection::new([Codec::Jpeg]),
+            search,
+            allow_larger: true,
+            min_quality: Some(60.0),
+            workers: 4,
+            gpu: cpu_only(),
+            ..CliConfig::default()
+        })
+        .run()
+        .unwrap();
+        assert_eq!(summary.report.failures, 0);
+        summary.report.reports.remove(0)
+    };
+
+    let staged = run("staged", crate::SearchMode::Staged);
+    let adaptive = run("adaptive", crate::SearchMode::Adaptive);
+
+    let staged_winner = &staged.candidates[staged.winner_index.unwrap()];
+    let adaptive_winner = &adaptive.candidates[adaptive.winner_index.unwrap()];
+    assert!(adaptive_winner.quality.unwrap().overall >= 60.0);
+    assert!(
+        adaptive_winner.size_bytes.unwrap() <= staged_winner.size_bytes.unwrap(),
+        "adaptive {} bytes > staged {} bytes",
+        adaptive_winner.size_bytes.unwrap(),
+        staged_winner.size_bytes.unwrap()
+    );
+}
+
+#[test]
+fn adaptive_search_respects_attempt_budget_and_handles_multi_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = noisy_source(dir.path(), "photo.png");
+
+    let budgeted = Optimizer::new(CliConfig {
+        inputs: vec![source.clone()],
+        out_dir: Some(dir.path().join("budget")),
+        formats: CodecSelection::new([Codec::Jpeg]),
+        search: crate::SearchMode::Adaptive,
+        min_quality: Some(0.0),
+        max_candidate_attempts: Some(1),
+        workers: 4,
+        gpu: cpu_only(),
+        ..CliConfig::default()
+    })
+    .run()
+    .unwrap();
+    assert_eq!(
+        budgeted.report.reports[0].search_stop_reason.as_deref(),
+        Some("candidate attempt budget of 1 reached")
+    );
+
+    // Multi-codec run (triggers 10-bit AVIF polish when avifenc is installed,
+    // and live monotonicity abort across concurrent format workers).
+    let tools = ToolInventory::detect();
+    let codecs = [Codec::Jpeg, Codec::Webp, Codec::Avif]
+        .into_iter()
+        .filter(|c| tools.available_for(*c))
+        .collect::<Vec<_>>();
+    let multi = Optimizer::new(CliConfig {
+        inputs: vec![source],
+        out_dir: Some(dir.path().join("multi")),
+        formats: CodecSelection::new(codecs),
+        search: crate::SearchMode::Adaptive,
+        min_quality: Some(70.0),
+        allow_larger: true,
+        workers: 4,
+        gpu: cpu_only(),
+        ..CliConfig::default()
+    })
+    .run()
+    .unwrap();
+    assert_eq!(multi.report.failures, 0);
+    let report = &multi.report.reports[0];
+    let winner = &report.candidates[report.winner_index.unwrap()];
+    assert!(winner.quality.unwrap().overall >= 70.0);
 }

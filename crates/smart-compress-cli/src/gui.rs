@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
@@ -29,6 +29,12 @@ const INPUT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "avif"];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
+const THUMB_PASSTHROUGH_BYTES: u64 = 2 * 1024 * 1024;
+const THUMB_MIN_PX: u32 = 64;
+const THUMB_MAX_PX: u32 = 1600;
+const THUMB_DEFAULT_PX: u32 = 512;
+const THUMB_MAX_PIXELS: u64 = 250_000_000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const DROP_DIR_PREFIX: &str = "smart-compress-drops-";
 /// Hex digits after the prefix: `random_hex(8)`.
 const DROP_DIR_ID_LEN: usize = 16;
@@ -70,6 +76,9 @@ struct Gui {
     drop_dir: PathBuf,
     /// Taken, and so released, before the drop folder is removed.
     drop_lock: Mutex<Option<File>>,
+    /// Serializes large-image thumbnail decodes so dropping a batch of 200 MP
+    /// photos does not multiply peak RAM usage.
+    thumb_gate: Mutex<()>,
 }
 
 /// What the page last told us, used to stop the server once its window is gone.
@@ -159,6 +168,7 @@ pub fn serve(port: u16, window: bool, open: bool) -> Result<()> {
         connections: AtomicUsize::new(0),
         drop_dir,
         drop_lock: Mutex::new(Some(drop_lock)),
+        thumb_gate: Mutex::new(()),
     });
     let url = format!("http://127.0.0.1:{port}/?t={}", gui.token);
     println!("smart-compress control panel: {url}");
@@ -371,7 +381,7 @@ fn read_body(stream: &mut TcpStream, request: &mut Request) -> Result<Vec<u8>> {
     // Thirty seconds plus one per MiB: a slower sender is not a browser.
     let deadline = Instant::now() + Duration::from_secs(30 + (request.content_length >> 20) as u64);
     let mut body = std::mem::take(&mut request.received);
-    let mut chunk = [0_u8; 64 * 1024];
+    let mut chunk = [0_u8; STREAM_CHUNK_BYTES];
     while body.len() < request.content_length {
         let read = read_before(stream, &mut chunk, deadline)?;
         body.extend_from_slice(&chunk[..read]);
@@ -519,13 +529,15 @@ fn handle(gui: &Arc<Gui>, mut stream: TcpStream) -> Result<()> {
             &json!({ "error": "requests must be application/json" }),
         );
     }
-    let body_bytes = if request.method == "POST" {
-        read_body(&mut stream, &mut request)?
-    } else {
-        Vec::new()
-    };
+    // Record liveness before streaming large uploads so big 200 MP transfers do
+    // not trip the window-mode silence exit.
+    {
+        let mut liveness = gui.liveness.lock().expect("liveness lock poisoned");
+        liveness.last_request = Instant::now();
+        liveness.closed_at = (request.path == "/api/bye").then_some(liveness.last_request);
+    }
     if is_upload {
-        let saved = save_upload(gui, request.query.get("name"), &body_bytes);
+        let saved = stream_upload(gui, &mut stream, &mut request);
         return match saved {
             Ok(value) => respond_json(&mut stream, "200 OK", &value),
             Err(error) => respond_json(
@@ -535,11 +547,11 @@ fn handle(gui: &Arc<Gui>, mut stream: TcpStream) -> Result<()> {
             ),
         };
     }
-    {
-        let mut liveness = gui.liveness.lock().expect("liveness lock poisoned");
-        liveness.last_request = Instant::now();
-        liveness.closed_at = (request.path == "/api/bye").then_some(liveness.last_request);
-    }
+    let body_bytes = if request.method == "POST" {
+        read_body(&mut stream, &mut request)?
+    } else {
+        Vec::new()
+    };
     let body: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -556,7 +568,16 @@ fn handle(gui: &Arc<Gui>, mut stream: TcpStream) -> Result<()> {
     };
     let result = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => return respond_page(&mut stream),
+        ("GET", "/api/ping") => Ok(json!({ "ok": true })),
         ("GET", "/api/file") => return serve_image(&mut stream, request.query.get("path")),
+        ("GET", "/api/thumb") => {
+            return serve_thumb(
+                gui,
+                &mut stream,
+                request.query.get("path"),
+                request.query.get("max"),
+            );
+        }
         ("GET", "/api/info") => Ok(info()),
         ("GET", "/api/status") => Ok(status(gui)),
         ("POST", "/api/pick") => pick(body["kind"].as_str().unwrap_or("files")),
@@ -711,10 +732,12 @@ fn remove_drop_dir(gui: &Gui) {
     let _ = std::fs::remove_dir_all(&gui.drop_dir);
 }
 
-/// Browsers hide the path of a dropped file, so the bytes are copied to a
-/// session folder and that copy becomes the input.
-fn save_upload(gui: &Gui, name: Option<&String>, bytes: &[u8]) -> Result<Value> {
-    let name = name
+/// Browsers hide the path of a dropped file, so the bytes are streamed straight
+/// to a session folder in 64 KB chunks without buffering the file in memory.
+fn stream_upload(gui: &Gui, stream: &mut TcpStream, request: &mut Request) -> Result<Value> {
+    let name = request
+        .query
+        .get("name")
         .map(Path::new)
         .and_then(Path::file_name)
         .context("dropped file has no name")?;
@@ -735,14 +758,57 @@ fn save_upload(gui: &Gui, name: Option<&String>, bytes: &[u8]) -> Result<Value> 
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let path = (0..1000)
-        .map(|attempt| match attempt {
-            0 => dir.join(name),
-            _ => dir.join(format!("{stem}-{attempt}.{extension}")),
+    let (path, file) = (0..1000)
+        .find_map(|attempt| {
+            let candidate = match attempt {
+                0 => dir.join(name),
+                _ => dir.join(format!("{stem}-{attempt}.{extension}")),
+            };
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .ok()
+                .map(|file| (candidate, file))
         })
-        .find(|path| !path.exists())
         .context("too many dropped files share this name")?;
-    std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+
+    let expected = request.content_length;
+    let deadline = Instant::now() + Duration::from_secs(30 + (expected >> 20) as u64);
+    let write_result = (|| -> Result<()> {
+        let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
+        let initial = std::mem::take(&mut request.received);
+        let take_initial = initial.len().min(expected);
+        writer
+            .write_all(&initial[..take_initial])
+            .with_context(|| format!("writing {}", path.display()))?;
+        let mut written = take_initial;
+        let mut last_ping = Instant::now();
+        let mut chunk = [0_u8; STREAM_CHUNK_BYTES];
+        while written < expected {
+            let read = read_before(stream, &mut chunk, deadline)?;
+            let take = read.min(expected - written);
+            writer
+                .write_all(&chunk[..take])
+                .with_context(|| format!("writing {}", path.display()))?;
+            written += take;
+            if last_ping.elapsed() >= Duration::from_secs(5) {
+                gui.liveness
+                    .lock()
+                    .expect("liveness lock poisoned")
+                    .last_request = Instant::now();
+                last_ping = Instant::now();
+            }
+        }
+        writer
+            .flush()
+            .with_context(|| format!("flushing {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(json!({ "path": path }))
 }
 
@@ -797,7 +863,10 @@ fn status(gui: &Gui) -> Value {
 fn start_run(gui: &Arc<Gui>, argv: Vec<String>) -> Result<Value> {
     let args = Args::try_parse_from(std::iter::once("smart-compress".to_string()).chain(argv))
         .map_err(|error| anyhow::anyhow!(error.render().to_string()))?;
-    anyhow::ensure!(!args.gui, "--gui cannot be started from the control panel");
+    anyhow::ensure!(
+        !args.gui && !args.gui_window && !args.gui_no_open,
+        "--gui, --gui-window and --gui-no-open cannot be started from the control panel"
+    );
     if let Some(message) = run_utility(&args)? {
         return Ok(json!({ "message": message }));
     }
@@ -882,19 +951,16 @@ fn stat(paths: &[String]) -> Value {
     )
 }
 
-fn serve_image(stream: &mut TcpStream, path: Option<&String>) -> Result<()> {
+fn validate_image_path(
+    path: Option<&String>,
+) -> Result<(PathBuf, &'static str), (&'static str, &'static [u8])> {
     let path = PathBuf::from(path.map(String::as_str).unwrap_or_default());
     // Previews only ever need image files; refuse to act as a general file server.
     if !has_extension(&path, &IMAGE_EXTENSIONS) {
-        return respond(stream, "403 Forbidden", "text/plain", b"not an image path");
+        return Err(("403 Forbidden", b"not an image path"));
     }
     if is_network_or_device_path(&path.to_string_lossy()) {
-        return respond(
-            stream,
-            "403 Forbidden",
-            "text/plain",
-            b"network paths are not served",
-        );
+        return Err(("403 Forbidden", b"network paths are not served"));
     }
     let content_type = match path
         .extension()
@@ -909,10 +975,151 @@ fn serve_image(stream: &mut TcpStream, path: Option<&String>) -> Result<()> {
         "jxl" => "image/jxl",
         _ => "image/jpeg",
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => respond(stream, "200 OK", content_type, &bytes),
-        Err(_) => respond(stream, "404 Not Found", "text/plain", b"file not found"),
+    Ok((path, content_type))
+}
+
+fn stream_file(
+    stream: &mut TcpStream,
+    file: File,
+    len: u64,
+    content_type: &str,
+    cache_control: &str,
+) -> Result<()> {
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return respond(stream, "403 Forbidden", "text/plain", b"not a regular file");
     }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: {cache_control}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reader = file.take(len);
+    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        stream.write_all(&buf[..read])?;
+    }
+    Ok(())
+}
+
+fn serve_image(stream: &mut TcpStream, path: Option<&String>) -> Result<()> {
+    let (path, content_type) = match validate_image_path(path) {
+        Ok(validated) => validated,
+        Err((status, body)) => return respond(stream, status, "text/plain", body),
+    };
+    let Ok(file) = File::open(&path) else {
+        return respond(stream, "404 Not Found", "text/plain", b"file not found");
+    };
+    let Ok(metadata) = file.metadata() else {
+        return respond(stream, "404 Not Found", "text/plain", b"file not found");
+    };
+    if !metadata.is_file() {
+        return respond(stream, "403 Forbidden", "text/plain", b"not a regular file");
+    }
+    stream_file(
+        stream,
+        file,
+        metadata.len(),
+        content_type,
+        "private, max-age=60",
+    )
+}
+
+fn serve_thumb(
+    gui: &Gui,
+    stream: &mut TcpStream,
+    path: Option<&String>,
+    max_param: Option<&String>,
+) -> Result<()> {
+    let (path, content_type) = match validate_image_path(path) {
+        Ok(validated) => validated,
+        Err((status, body)) => return respond(stream, status, "text/plain", body),
+    };
+    let max = max_param
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(THUMB_DEFAULT_PX)
+        .clamp(THUMB_MIN_PX, THUMB_MAX_PX);
+    let Ok(file) = File::open(&path) else {
+        return respond(stream, "404 Not Found", "text/plain", b"file not found");
+    };
+    let Ok(metadata) = file.metadata() else {
+        return respond(stream, "404 Not Found", "text/plain", b"file not found");
+    };
+    if !metadata.is_file() {
+        return respond(stream, "403 Forbidden", "text/plain", b"not a regular file");
+    }
+    let file_len = metadata.len();
+    let can_decode = matches!(content_type, "image/png" | "image/jpeg" | "image/webp");
+    if file_len <= THUMB_PASSTHROUGH_BYTES || !can_decode {
+        return stream_file(stream, file, file_len, content_type, "private, max-age=300");
+    }
+    drop(file);
+
+    let thumb = {
+        let _guard = gui.thumb_gate.lock().expect("thumb gate lock poisoned");
+        let limits = smart_compress_core::image_probe::ImageDecodeLimits {
+            max_pixels: THUMB_MAX_PIXELS,
+            ..smart_compress_core::image_probe::ImageDecodeLimits::default()
+        };
+        let Ok(mut decoded) =
+            smart_compress_core::image_probe::decode_source_with_limits(&path, limits)
+        else {
+            return respond(
+                stream,
+                "422 Unprocessable Entity",
+                "text/plain",
+                b"could not decode image for preview",
+            );
+        };
+        smart_compress_core::image_probe::apply_orientation(
+            &mut decoded.image,
+            decoded.metadata.orientation,
+        );
+        if decoded.image.width() > max || decoded.image.height() > max {
+            decoded.image.thumbnail(max, max)
+        } else {
+            decoded.image
+        }
+    };
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let has_alpha = thumb.color().has_alpha();
+    let (ext, out_type) = if has_alpha {
+        ("png", "image/png")
+    } else {
+        ("jpg", "image/jpeg")
+    };
+    std::fs::create_dir_all(&gui.drop_dir)
+        .with_context(|| format!("creating {}", gui.drop_dir.display()))?;
+    let tmp_path = gui
+        .drop_dir
+        .join(format!(".thumb-{}.{}", random_hex(8)?, ext));
+    let _cleanup = RemoveOnDrop(tmp_path.clone());
+    // `image` is not a direct dependency of smart-compress-cli, so save via DynamicImage::save
+    // (PNG for alpha, JPEG at the image crate's default quality for opaque images).
+    let save_result = if has_alpha {
+        thumb.save(&tmp_path)
+    } else {
+        thumb.to_rgb8().save(&tmp_path)
+    };
+    if save_result.is_err() {
+        return respond(
+            stream,
+            "500 Internal Server Error",
+            "text/plain",
+            b"could not encode thumbnail",
+        );
+    }
+    let out_file = File::open(&tmp_path)?;
+    let out_len = out_file.metadata()?.len();
+    stream_file(stream, out_file, out_len, out_type, "private, max-age=300")
 }
 
 // Native dialogs go through Windows PowerShell so no GUI toolkit is linked;
@@ -1012,6 +1219,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             drop_dir: std::env::temp_dir().join("smart-compress-test-unused"),
             drop_lock: Mutex::new(None),
+            thumb_gate: Mutex::new(()),
         });
         let served = Arc::clone(&gui);
         std::thread::spawn(move || accept_connections(&listener, &served));
@@ -1025,9 +1233,9 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream.write_all(head.as_bytes()).unwrap();
-        let mut reply = String::new();
-        let _ = stream.read_to_string(&mut reply);
-        reply
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
     }
 
     #[test]
@@ -1246,5 +1454,128 @@ mod tests {
         assert!(has_extension(Path::new("a/b.JPG"), &IMAGE_EXTENSIONS));
         assert!(!has_extension(Path::new("a/.env"), &IMAGE_EXTENSIONS));
         assert!(!has_extension(Path::new("a/id_rsa"), &IMAGE_EXTENSIONS));
+    }
+
+    #[test]
+    fn ping_returns_ok_and_updates_liveness() {
+        let (port, gui) = test_server();
+        let old = Instant::now() - Duration::from_secs(60);
+        gui.liveness.lock().unwrap().last_request = old;
+        let reply = exchange(
+            port,
+            &format!("GET /api/ping?t={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains(r#"{"ok":true}"#), "{reply}");
+        assert!(gui.liveness.lock().unwrap().last_request > old);
+    }
+
+    #[test]
+    fn upload_streams_to_disk_and_updates_liveness() {
+        let temp = std::env::temp_dir().join(format!("sc-upload-test-{}", random_hex(8).unwrap()));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upload_port = listener.local_addr().unwrap().port();
+        let old = Instant::now() - Duration::from_secs(60);
+        let gui = Arc::new(Gui {
+            token: TEST_TOKEN.to_string(),
+            port: upload_port,
+            state: Mutex::new(RunState::default()),
+            liveness: Mutex::new(Liveness {
+                last_request: old,
+                closed_at: None,
+            }),
+            connections: AtomicUsize::new(0),
+            drop_dir: temp.clone(),
+            drop_lock: Mutex::new(None),
+            thumb_gate: Mutex::new(()),
+        });
+        let served = Arc::clone(&gui);
+        std::thread::spawn(move || accept_connections(&listener, &served));
+
+        let payload = vec![b'A'; 150_000];
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, upload_port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /api/upload?t={TEST_TOKEN}&name=sample.png HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        stream.write_all(&payload).unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let body = reply.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let saved_path = PathBuf::from(parsed["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        assert!(gui.liveness.lock().unwrap().last_request > old);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn start_run_rejects_all_gui_flags() {
+        let (_, gui) = test_server();
+        for flag in ["--gui", "--gui-window", "--gui-no-open"] {
+            let error = start_run(&gui, vec![flag.to_string()]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot be started from the control panel"),
+                "{flag}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_and_thumb_endpoints_stream_with_cache_headers_and_refuse_non_images() {
+        let (port, _) = test_server();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny.png")
+            .canonicalize()
+            .unwrap();
+        let fixture_str = fixture.to_string_lossy();
+        let fixture_str = fixture_str.strip_prefix(r"\\?\").unwrap_or(&fixture_str);
+        let encoded_fixture = fixture_str
+            .replace('\\', "%5C")
+            .replace(':', "%3A")
+            .replace(' ', "%20");
+        let file_reply = exchange(
+            port,
+            &format!(
+                "GET /api/file?t={TEST_TOKEN}&path={encoded_fixture} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(file_reply.starts_with("HTTP/1.1 200"), "{file_reply}");
+        assert!(
+            file_reply.contains("Cache-Control: private, max-age=60"),
+            "{file_reply}"
+        );
+        assert!(
+            file_reply.contains("Content-Type: image/png"),
+            "{file_reply}"
+        );
+
+        let thumb_reply = exchange(
+            port,
+            &format!(
+                "GET /api/thumb?t={TEST_TOKEN}&path={encoded_fixture}&max=160 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(thumb_reply.starts_with("HTTP/1.1 200"), "{thumb_reply}");
+        assert!(
+            thumb_reply.contains("Cache-Control: private, max-age=300"),
+            "{thumb_reply}"
+        );
+
+        let bad_reply = exchange(
+            port,
+            &format!(
+                "GET /api/thumb?t={TEST_TOKEN}&path=Cargo.toml&max=160 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(bad_reply.starts_with("HTTP/1.1 403"), "{bad_reply}");
     }
 }

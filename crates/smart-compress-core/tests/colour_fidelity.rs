@@ -1140,3 +1140,65 @@ fn external_metric_sees_identical_pixels_in_a_wide_gamut_image() {
         assert!(score > 99.0, "{policy:?}: {score}");
     }
 }
+
+/// Regression test: a JPEG with an embedded plain sRGB ICC profile run under
+/// `MetadataPolicy::Strip` must not leak that ICC profile back through
+/// `raw_jpeg_source` into AVIF or JXL outputs.
+#[test]
+fn srgb_icc_jpeg_under_strip_drops_icc_in_avif_and_jxl() {
+    let tools = Tools::detect();
+    let dir = tempfile::tempdir().unwrap();
+    let icc = rgb_profile(SRGB, Curve::Srgb);
+    let source = smooth_colours();
+    let mut jpeg_bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 90);
+    encoder.set_icc_profile(icc.clone()).unwrap();
+    encoder.encode_image(&source).unwrap();
+    let input = write(dir.path(), "srgb-icc.jpg", &jpeg_bytes);
+    assert_eq!(icc_of(&input).as_deref(), Some(icc.as_slice()));
+
+    for codec in [Codec::Avif, Codec::Jxl] {
+        if !tools.can_run(codec) {
+            continue;
+        }
+        let out = dir.path().join(format!("{codec:?}-strip"));
+        let mut cfg = config(&input, &out, codec, MetadataPolicy::Strip);
+        cfg.min_quality = Some(0.0);
+        let report = run(cfg);
+        let label = format!("{codec:?} strip");
+        assert!(report.errors.is_empty(), "{label}: {:?}", report.errors);
+        let output = PathBuf::from(report.output.as_deref().expect(&label));
+        match codec {
+            Codec::Avif => {
+                let info = run_tool(
+                    tools.avifdec.as_ref().unwrap(),
+                    &["--info".into(), output.clone().into()],
+                );
+                assert!(
+                    !info.contains("ICC Profile    : Present"),
+                    "{label}: ICC profile leaked into AVIF:\n{info}"
+                );
+                assert_eq!(
+                    icc_of(&tools.avif_to_png(&output)),
+                    None,
+                    "{label}: decoded AVIF PNG carried an ICC profile"
+                );
+            }
+            Codec::Jxl => {
+                let Some(jxlinfo) = &tools.jxlinfo else {
+                    println!("jxlinfo not found: JPEG XL ICC check skipped");
+                    continue;
+                };
+                let info = run_tool(jxlinfo, &["-v".into(), output.clone().into()]);
+                let lower = info.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("icc")
+                        && info.contains("sRGB primaries")
+                        && info.contains("sRGB transfer function"),
+                    "{label}: ICC profile leaked into JXL:\n{info}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}

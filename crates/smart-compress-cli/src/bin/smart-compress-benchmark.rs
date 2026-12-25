@@ -74,8 +74,8 @@ struct Args {
     #[arg(long, value_enum, value_delimiter = ',')]
     modes: Vec<Mode>,
 
-    /// Score that decides acceptance. The GPU only computes the built-in
-    /// score, so backend comparisons are most telling with `builtin`.
+    /// Score that decides acceptance. GPU acceleration covers both SSIMULACRA2
+    /// (`auto`) and the built-in metric (`builtin`).
     #[arg(long, value_enum, default_value_t = MetricArg::Auto)]
     metric: MetricArg,
 

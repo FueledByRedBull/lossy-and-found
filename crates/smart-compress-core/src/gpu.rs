@@ -194,14 +194,28 @@ pub(crate) fn select_adapters(
     device: Option<u32>,
 ) -> Vec<(wgpu::Adapter, GpuAdapterReport)> {
     let instance = wgpu::Instance::default();
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
-        .into_iter()
-        .map(|adapter| {
-            let report = adapter_report(&adapter);
-            (adapter, report)
-        })
-        .collect();
-    filter_and_rank(adapters, name, vendor, device)
+    let wants_gl = name.is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("gl") || lower.contains("opengl") || lower.contains("wgl")
+    });
+    let enumerate = |backends| {
+        pollster::block_on(instance.enumerate_adapters(backends))
+            .into_iter()
+            .map(|adapter| {
+                let report = adapter_report(&adapter);
+                (adapter, report)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut ranked = if wants_gl {
+        filter_and_rank(enumerate(wgpu::Backends::all()), name, vendor, device)
+    } else {
+        filter_and_rank(enumerate(wgpu::Backends::PRIMARY), name, vendor, device)
+    };
+    if ranked.is_empty() && !wants_gl {
+        ranked = filter_and_rank(enumerate(wgpu::Backends::all()), name, vendor, device);
+    }
+    ranked
 }
 
 pub(crate) fn adapter_report(adapter: &wgpu::Adapter) -> GpuAdapterReport {
@@ -267,7 +281,7 @@ fn rgba_bytes(pixels: u64) -> u64 {
 }
 
 fn metric_readback_bytes(metric_pixels: u64) -> u64 {
-    const COMPONENTS: u64 = 8;
+    const COMPONENTS: u64 = 10;
     const WORKGROUP_SIZE: u64 = 256;
     metric_pixels
         .div_ceil(WORKGROUP_SIZE)
@@ -316,7 +330,7 @@ fn selected_metric_tile_pixels(width: u32, height: u32, limit_bytes: u64) -> Opt
 }
 
 fn metric_dispatch_bytes(width: u32, rows: u32) -> u64 {
-    const COMPONENTS: u64 = 8;
+    const COMPONENTS: u64 = 10;
     const WORKGROUP_SIZE: u64 = 256;
     let pixels = width as u64 * rows as u64;
     let rgba_bytes = pixels.saturating_mul(4);

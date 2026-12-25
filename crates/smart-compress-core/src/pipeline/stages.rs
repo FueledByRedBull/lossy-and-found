@@ -34,6 +34,9 @@ pub(super) struct SearchContext<'a> {
     pub(super) gated: bool,
     /// The formats start at a predicted quality instead of a coarse grid.
     pub(super) predicted: bool,
+    pub(super) is_photo: bool,
+    pub(super) raw_jpeg_source: Option<&'a Path>,
+    pub(super) source_pixels: u64,
     pub(super) candidate_total: usize,
     pub(super) pool: &'a rayon::ThreadPool,
     pub(super) encoder_source: &'a Path,
@@ -50,7 +53,7 @@ pub(super) struct SearchContext<'a> {
 }
 
 impl<'a> SearchContext<'a> {
-    fn request(
+    pub(super) fn request(
         &self,
         candidate_index: usize,
         codec: Codec,
@@ -139,6 +142,12 @@ impl Optimizer {
         temp_usage: &mut TempUsageGuard,
         report: &mut ImageReport,
     ) -> Option<String> {
+        if self.config.search == crate::config::SearchMode::Adaptive
+            && ctx.parallelism > 1
+            && !self.config.verbose
+        {
+            return self.run_adaptive(ctx, candidate_plan, temp_usage, report);
+        }
         let mut best: Option<AcceptedCandidate> = None;
         // Encoding, decoding and scoring a candidate depend only on the source,
         // so the planned grid is evaluated concurrently and the decisions below

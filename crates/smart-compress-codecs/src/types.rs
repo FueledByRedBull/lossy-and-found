@@ -43,6 +43,14 @@ impl Codec {
         !matches!(self, Self::Jpeg)
     }
 
+    pub fn max_dimension(self) -> Option<u32> {
+        match self {
+            Self::Webp => Some(16_383),
+            Self::Jpeg => Some(65_535),
+            _ => None,
+        }
+    }
+
     pub fn compatibility_rank(self) -> u8 {
         match self {
             Self::Jpeg => 5,
@@ -83,6 +91,23 @@ pub struct EncodeJob<'a> {
     pub metadata: &'a MetadataPayload,
     /// Worker threads an external encoder may use for this job.
     pub threads: usize,
+}
+
+/// Optional fast-path inputs and tuning hints passed alongside an [`EncodeJob`].
+#[derive(Debug, Clone, Default)]
+pub struct EncodeHints {
+    /// Uncompressed PPM (`P6`), PGM (`P5`), or PAM (`P7`) file matching `job.original`.
+    pub pnm_source: Option<PathBuf>,
+    /// Untouched source JPEG when no orientation, alpha, or resize transform was applied.
+    pub raw_jpeg_source: Option<PathBuf>,
+    /// Whether the image is classified as a photograph (enables YUV 4:2:0 lossy tuning).
+    pub is_photo: bool,
+    /// True when reading `raw_jpeg_source` directly and EXIF/XMP should be stripped by the tool.
+    pub strip_exif_in_tool: bool,
+    /// True when an embedded ICC profile must be ignored by an external tool reading `raw_jpeg_source`.
+    pub strip_icc_in_tool: bool,
+    /// Promote 8-bit opaque lossy AVIF encodes to 10-bit (`-d 10`) for better gradient efficiency.
+    pub avif_10bit: bool,
 }
 
 #[derive(Debug, Clone, Default)]

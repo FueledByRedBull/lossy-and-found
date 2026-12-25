@@ -184,7 +184,7 @@ pub fn run_process_threads(
             // Poll quickly at first: on small images most tools exit within
             // a few milliseconds and a fixed wait would dominate.
             Ok(None) if start.elapsed() <= timeout => thread::sleep(Duration::from_millis(
-                (1 + start.elapsed().as_millis() as u64 / 10).min(20),
+                (1 + start.elapsed().as_millis() as u64 / 25).min(5),
             )),
             Ok(None) => {
                 terminate_process_tree(child.id());

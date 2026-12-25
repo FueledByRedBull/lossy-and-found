@@ -20,95 +20,77 @@ reason that is measured:
 - Use mature external encoders where they beat or are easier to maintain than a
   native integration. Do not write a new image codec.
 - Promote a path to the default only when an end-to-end benchmark shows at least
-  a 10% median gain with no material p95 regression and identical decisions.
+  a 10% median gain with no material p95 regression and equivalent or better
+  decisions.
 
 ## Open work
 
-### Speed
+### Speed and scoring
 
-- Single-image latency misses its gates at a 7-core cap for 3.8 MP (11.8 s
-  against 10 s) and 12 MP (about 32 s against 30 s). Encoding and the external
-  SSIMULACRA2 process are the remaining costs.
-- The predicted search (`--search predicted`) is faster at the balanced preset
-  (a 12 MP photo in 20 to 29 s against 28 to 38 s) but slower at strict and
-  aggressive, so it is opt-in. Before it can be the default: probe the ceiling
-  alone when the estimate lies above it, widen the first round at floor 70,
-  and test it with the cache, resume, budgets, images over 16 MP and
-  transparency. Its starting qualities were fitted on re-encoded stock JPEGs
-  only.
-- In-process SSIMULACRA2 scoring (`--metric ssimulacra2-inprocess`) is opt-in
-  until its differences of up to 1.2 points from the tool on synthetic
-  ICC-profile and checkerboard images are explained. It is untested with the
-  GPU scoring options. Open question: whether `auto` should use it instead of
-  the built-in score when the tool is missing.
-- With both, encoding is 35 to 55% of the per-candidate time and scoring 30 to
-  50%; a photo still needs two to three rounds.
+- 10-bit GPU SSIMULACRA2 scoring: 10-bit AVIF polish candidates currently fall
+  back to in-process CPU `fast-ssim2` (and are skipped under `--gpu-required`).
+  Adding 10-bit upload support to the `wgpu` SSIMULACRA2 compute shaders would
+  keep the entire pipeline on the GPU.
+- Continuous floating-point distance (`-d`) search for `cjxl` and `cjpegli`
+  instead of integer quality steps, to tighten rate-distortion convergence on
+  high-detail photos.
 - Hardware AV1 encoding (for example AMF or NVENC through ffmpeg) has not been
-  evaluated, so its speed and size against the software encoder are unmeasured.
-  No hardware encoder is used.
+  evaluated against software `libaom`, so no hardware encoder is used.
+- Images above 16 MP are scored on a 3x3 mosaic of full-resolution 1024 px
+  samples; a small high-detail region between the sampled tiles can still be
+  missed.
 
 ### Quality of results
 
-- AVIF coarse probes run at a faster encoder effort than the final encode, so
-  a winner can be a file made at the probe effort, and the staged search
-  sometimes stops one or two quality steps above a quality that passes.
-- An opt-in mode that scrubs the colour hidden under fully transparent pixels.
-  Today that colour is ignored by the built-in score but still reaches the
-  encoders unchanged, so it can cost bytes.
-- AVIF searches for the quality crossing at a cheaper encoder effort and then
-  re-encodes near it at the final effort. An edge case in that final-effort
-  re-encode is known and still open.
-- Images above 16 MP are scored on a 3 x 3 mosaic of full-resolution samples; a
-  small busy region between the samples can be missed.
+- An opt-in mode that clears RGB values hidden under fully transparent pixels.
+  Today those values are ignored by the built-in score but still reach the
+  encoders unchanged, where they can cost bytes.
 
 ### Colour
 
-- Not covered: EXIF colour-space flags in untagged JPEGs, HDR gain maps and
-  rendering intent. Profile carriage is pinned by tests against the tool versions
-  the fetch script installs and is not checked at run time.
+- Not covered: EXIF colour-space flags in untagged JPEGs, HDR gain maps, and
+  rendering intent. Profile carriage is pinned by tests against the tool
+  versions that `tools/fetch-tools.ps1` installs and is not re-checked at run
+  time.
 - No colour conversion and no wide-gamut or HDR output. Sources that cannot be
   carried unchanged are refused with a reason.
 
 ### Code
 
-- Add a keyed check to the score cache. Cached files are verified by hash, but
-  someone who can write to the cache folder and recompute hashes could alter a
-  stored score.
-- Peak memory on 12 MP photos is about 5.5 GB over the process tree, above the
-  per-class budgets in the benchmarking document. The share given to SSIMULACRA2
-  processes was measured on one 31 GB machine only.
+- Add a keyed check to the score cache. Cached files are verified by BLAKE3
+  hash, but someone who can write to the cache folder and recompute hashes
+  could alter a stored score.
 
 ### Platforms and distribution
 
-- Windows is the only tested platform. Process-tree termination, the Ctrl+C
-  handler, physical-memory detection, the control-panel window and the native
-  file dialogs are Windows-only, and the fetch script downloads Windows builds.
-  Supporting other platforms means providing each of these, and CI for them. See
-  [Platform notes](docs/usage.md#platform-notes).
-- Published release binaries. Today the program is built from source; see
-  [docs/release.md](docs/release.md) for how a package is staged.
+- Windows is the only tested and packaged platform. Process-tree termination,
+  the Ctrl+C handler, the control-panel window, and native file dialogs are
+  Windows-only, and `tools/fetch-tools.ps1` downloads Windows builds. Linux and
+  macOS have physical-memory detection implemented, but have no CI or prebuilt
+  packages yet. See [Platform notes](docs/usage.md#platform-notes).
 
 ## Not pursued
 
-- GPU tuning (buffer reuse, batched submissions, asynchronous completion, GPU-side
-  reductions). The GPU stage is under 1% of a run: timestamp queries put GPU
-  compute at 0.6 to 0.7 ms per candidate, inside about 10 ms of upload and
-  readback, against 1 to 5 s per candidate for encoding and SSIMULACRA2. Revisit
-  only if the built-in score becomes the deciding score on large batches of small
-  images. The experimental prepared-GPU preprocessing path stays in the code, off
-  by default: it was 5% faster at 49.9 MP and 1% slower at 199.8 MP, below the
-  10% gate.
+- Built-in PSNR GPU micro-tuning (extra buffer pools or async queues for the
+  non-perceptual metric): GPU SSIMULACRA2 now handles perceptual scoring
+  directly on the GPU, leaving external encoders as the dominant runtime cost.
+  The experimental prepared-GPU preprocessing path stays in the code, off by
+  default.
 - Reduced-resolution decoding to speed up scoring: reduced scores read 4 to 22
   points high on photos and cannot gate acceptance.
-- In-process JPEG XL and AVIF decoding: it would save about 5% of summed work.
-  `jxl-oxide` (pure Rust, MIT/Apache) is the candidate if that share grows.
+- Passing PNM files to Windows `cwebp.exe`: libwebp 1.6.0 on Windows routes
+  unknown inputs through WIC and fails on PPM/PAM, so `cwebp` keeps fast PNG
+  input.
+- Enabling `cwebp -sharp_yuv`: measured slower and slightly larger on stock
+  photos.
+- In-process JPEG XL and AVIF decoding: `djxl` PAM output and `avifdec` Y4M
+  output already cut decode overhead sharply. `jxl-oxide` (pure Rust,
+  MIT/Apache) remains an option if decode time grows back into a bottleneck.
 
 ## Deferred ideas
 
 Considered, not started:
 
-- Bayesian or bandit allocation of candidates (only if the measured pruning no
-  longer meets the latency targets).
 - Saliency-weighted or protected-region scoring; face and text detection;
   perceptual difference heat maps.
 - Multi-output bundles (AVIF with WebP and JPEG fallbacks); crop and resize

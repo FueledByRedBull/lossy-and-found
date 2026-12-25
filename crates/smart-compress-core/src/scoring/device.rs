@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::gpu::{GpuAdapterReport, adapter_report, select_adapters};
 
 use super::{
@@ -137,6 +139,9 @@ impl GpuWgpuBackend {
             metric_bind_group_layout,
             transform_pipeline,
             transform_bind_group_layout,
+            ssim2_pipelines: OnceLock::new(),
+            gpu_submit_lock: std::sync::Mutex::new(()),
+            max_vram_bytes,
             max_dispatch_bytes,
             adapter_report,
         })

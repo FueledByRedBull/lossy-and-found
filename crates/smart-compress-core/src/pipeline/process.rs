@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -11,11 +12,11 @@ use std::{
 use anyhow::Result;
 use smart_compress_codecs::{
     Codec, EncoderSettings, MetadataPayload, Permit, WaitEnded, cancellation_requested,
-    normalized_png,
+    write_fast_png, write_pnm,
 };
 
 use super::{
-    Optimizer, SCORING_VERSION,
+    ImageEncodeMeta, Optimizer, SCORING_VERSION,
     guards::{ActiveCandidate, FileProgressGuard, TempUsageGuard, directory_bytes},
     inputs::input_identity,
     output::metadata_payload,
@@ -31,7 +32,9 @@ use crate::{
     config::MetadataPolicy,
     decision::DecisionPolicy,
     gpu::{GpuStatus, GpuWorkEstimate},
-    image_probe::{DecodedSource, apply_orientation, icc_profile_mismatch, probe_image},
+    image_probe::{
+        ContentClass, DecodedSource, apply_orientation, icc_profile_mismatch, probe_image,
+    },
     memory,
     report::{ImageOutcome, ImageReport, ImageStageTimings},
     scoring::{FULL_SIZE_METRIC_PIXELS, GpuPreparedOriginal, OriginalImage},
@@ -60,28 +63,41 @@ struct SourceImage {
     metadata_payload: MetadataPayload,
     min_quality: f32,
     has_alpha: bool,
+    source_file_had_icc: bool,
+}
+
+struct ImageEncodeMetaGuard {
+    map: Arc<Mutex<HashMap<PathBuf, ImageEncodeMeta>>>,
+    key: PathBuf,
+}
+
+impl Drop for ImageEncodeMetaGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+    }
 }
 
 /// What the candidates of one image read and write. The field order is the
-/// drop order and matters: the usage count goes first, then the candidate
-/// folder, then the normalized copy.
+/// drop order and matters: the usage count goes first, then the encoder meta
+/// entry, then the candidate folder (which also holds fast normalized sources).
 struct Workspace {
     temp_usage: TempUsageGuard,
+    _encode_meta: ImageEncodeMetaGuard,
     candidate_dir: tempfile::TempDir,
-    normalized: Option<(tempfile::TempDir, PathBuf)>,
+    normalized_path: Option<PathBuf>,
     absolute_input: PathBuf,
+    raw_jpeg_source: Option<PathBuf>,
+    is_photo: bool,
     cache_source_hash: Option<String>,
     external_metric_original: Option<PathBuf>,
 }
 
 /// The file the encoders read: the normalized copy when there is one.
-fn encoder_source<'a>(
-    normalized: &'a Option<(tempfile::TempDir, PathBuf)>,
-    absolute_input: &'a Path,
-) -> &'a Path {
-    normalized
-        .as_ref()
-        .map_or(absolute_input, |(_, path)| path.as_path())
+fn encoder_source<'a>(normalized_path: &'a Option<PathBuf>, absolute_input: &'a Path) -> &'a Path {
+    normalized_path.as_deref().unwrap_or(absolute_input)
 }
 
 impl Optimizer {
@@ -208,14 +224,22 @@ impl Optimizer {
             "injected panic"
         );
 
-        let Some((decoded, alpha_changed)) = self.decode_source(input, &mut report) else {
+        let Some((decoded, alpha_changed, source_file_had_icc)) =
+            self.decode_source(input, &mut report)
+        else {
             return report;
         };
         let orientation_applied = decoded.metadata.orientation_applied();
         let Some(gpu) = self.preprocess_on_gpu(&decoded, &mut report) else {
             return report;
         };
-        let source = self.read_source(input, decoded, gpu.prepared_original.as_ref(), &mut report);
+        let source = self.read_source(
+            input,
+            decoded,
+            source_file_had_icc,
+            gpu.prepared_original.as_ref(),
+            &mut report,
+        );
         if self.ends_before_search(&mut report) {
             return report;
         }
@@ -229,9 +253,16 @@ impl Optimizer {
         else {
             return report;
         };
+        let content_class = report
+            .probe
+            .as_ref()
+            .expect("probe set after successful decode")
+            .content_class;
         let Some(mut workspace) = self.prepare_workspace(
             input,
             (orientation_applied, alpha_changed),
+            &candidate_plan,
+            content_class,
             &source,
             &mut report,
         ) else {
@@ -259,9 +290,12 @@ impl Optimizer {
             concurrency,
             gated,
             predicted,
+            is_photo: workspace.is_photo,
+            raw_jpeg_source: workspace.raw_jpeg_source.as_deref(),
+            source_pixels,
             candidate_total,
             pool: self.pool().expect("run builds the worker pool"),
-            encoder_source: encoder_source(&workspace.normalized, &workspace.absolute_input),
+            encoder_source: encoder_source(&workspace.normalized_path, &workspace.absolute_input),
             original: &source.original,
             metadata: &source.metadata_payload,
             prepared_original: gpu.prepared_original.as_ref(),
@@ -302,11 +336,13 @@ impl Optimizer {
         let temp_budgeted =
             self.config.max_temp_bytes.is_some() || self.config.max_run_temp_bytes.is_some();
         let source_pixels = self.source_pixels(input, original_size);
-        let alone = memory::single_image_bytes(
-            source_pixels,
-            self.use_ssimulacra2
-                .then_some(source_pixels.min(FULL_SIZE_METRIC_PIXELS)),
-        );
+        let metric_px = memory::metric_pixels(source_pixels);
+        let alone = if self.uses_gpu_ssim2() {
+            memory::single_image_bytes(source_pixels, None)
+                .saturating_add(memory::gpu_metric_bytes(metric_px))
+        } else {
+            memory::single_image_bytes(source_pixels, self.use_ssimulacra2.then_some(metric_px))
+        };
         if alone > self.memory_limit {
             report.warnings.push(format!(
                 "this image alone is estimated to need {} MiB, more than the whole memory limit of {} MiB; it runs on its own and may use more than the limit",
@@ -341,8 +377,13 @@ impl Optimizer {
         // The image reserves its memory before it is decoded. One larger than
         // the limit is granted the whole of it, and so runs alone.
         let admission_start = Instant::now();
+        let metric_px = memory::metric_pixels(source_pixels);
         let reference = if self.ssimulacra2_in_process {
-            memory::in_process_reference_bytes(source_pixels.min(FULL_SIZE_METRIC_PIXELS))
+            if self.uses_gpu_ssim2() {
+                memory::gpu_metric_bytes(metric_px)
+            } else {
+                memory::in_process_reference_bytes(metric_px)
+            }
         } else {
             0
         };
@@ -367,13 +408,14 @@ impl Optimizer {
     }
 
     /// Decodes the source and applies the alpha policy and the colour profile
-    /// checks. Returns the decoded source and whether the alpha policy changed
-    /// the image; None when the image cannot go on.
+    /// checks. Returns the decoded source, whether the alpha policy changed
+    /// the image, and whether the source file carried an ICC profile before
+    /// any mismatch drop; None when the image cannot go on.
     fn decode_source(
         &self,
         input: &Path,
         report: &mut ImageReport,
-    ) -> Option<(DecodedSource, bool)> {
+    ) -> Option<(DecodedSource, bool, bool)> {
         let source_decode_start = Instant::now();
         let decoded = self.decode_input(input);
         report.timings.source_decode_ms = Some(source_decode_start.elapsed().as_millis() as u64);
@@ -397,6 +439,7 @@ impl Optimizer {
                 return None;
             }
         };
+        let source_file_had_icc = decoded.metadata.icc_profile.is_some();
         if let Some(reason) = decoded
             .metadata
             .icc_profile
@@ -415,7 +458,7 @@ impl Optimizer {
             );
         }
         report.warnings.append(&mut decoded.metadata.warnings);
-        Some((decoded, alpha_changed))
+        Some((decoded, alpha_changed, source_file_had_icc))
     }
 
     /// Prepares the original on the GPU when the image is scored there; None
@@ -474,6 +517,7 @@ impl Optimizer {
         &self,
         input: &Path,
         mut decoded: DecodedSource,
+        source_file_had_icc: bool,
         prepared_original: Option<&GpuPreparedOriginal>,
         report: &mut ImageReport,
     ) -> SourceImage {
@@ -530,6 +574,7 @@ impl Optimizer {
             metadata_payload,
             min_quality,
             has_alpha,
+            source_file_had_icc,
         }
     }
 
@@ -610,25 +655,100 @@ impl Optimizer {
         &self,
         input: &Path,
         (orientation_applied, alpha_changed): (bool, bool),
+        candidate_plan: &[(Codec, EncoderSettings)],
+        content_class: ContentClass,
         source: &SourceImage,
         report: &mut ImageReport,
     ) -> Option<Workspace> {
         let SourceImage {
             original,
             metadata_payload,
+            has_alpha,
+            source_file_had_icc,
             ..
         } = source;
+        // Tools run in their own folder and read a leading `-` as an option,
+        // so the input they are given is absolute.
+        let absolute_input = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+        let is_jpeg_input = input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"));
+        // Avoid passing the raw JPEG when an ICC profile present in the file
+        // was dropped (e.g. plain sRGB under Strip, or a mismatched profile),
+        // so external tools cannot leak it back into the output.
+        let dropped_source_icc = *source_file_had_icc && metadata_payload.icc_profile.is_none();
+        let raw_jpeg_source = (is_jpeg_input
+            && !orientation_applied
+            && !alpha_changed
+            && !*has_alpha
+            && !dropped_source_icc
+            && (matches!(self.config.metadata, MetadataPolicy::Keep)
+                || metadata_payload.icc_profile.is_none()))
+        .then(|| absolute_input.clone());
+        let strip_exif_in_tool = !matches!(self.config.metadata, MetadataPolicy::Keep);
+        let is_photo = matches!(content_class, ContentClass::Photo);
+
+        let pnm_is_8bit_opaque = matches!(
+            **original,
+            image::DynamicImage::ImageLuma8(_) | image::DynamicImage::ImageRgb8(_)
+        );
+        let needs_pnm = candidate_plan.iter().any(|(codec, _)| {
+            *codec == Codec::Jxl || (*codec == Codec::Jpeg && pnm_is_8bit_opaque)
+        });
+        let plan_needs_png = candidate_plan.iter().any(|(codec, settings)| match codec {
+            Codec::Webp => true,
+            Codec::Png => matches!(settings, EncoderSettings::Palette { .. }),
+            Codec::Avif => {
+                matches!(settings, EncoderSettings::Lossless) || raw_jpeg_source.is_none()
+            }
+            Codec::Jpeg => !pnm_is_8bit_opaque,
+            Codec::Jxl => false,
+        });
         // External encoders copy EXIF/XMP from a source file they read
         // directly, so only `keep` may hand them the untouched input.
         let needs_normalized_source = orientation_applied
             || alpha_changed
+            || dropped_source_icc
             || !external_tools_accept_input(input)
             || !metadata_payload.is_empty()
             || !matches!(self.config.metadata, MetadataPolicy::Keep);
+
+        let candidate_dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                report.errors.push(format!("{error:#}"));
+                return None;
+            }
+        };
+        let encode_meta_key = candidate_dir.path().to_path_buf();
+        let _encode_meta = ImageEncodeMetaGuard {
+            map: Arc::clone(&self.image_encode_meta),
+            key: encode_meta_key.clone(),
+        };
+
         let normalize_start = Instant::now();
-        let normalized = if needs_normalized_source {
-            match work(1).and_then(|_unit| normalized_png(original, metadata_payload)) {
-                Ok(value) => Some(value),
+        let normalized_path = if needs_normalized_source && plan_needs_png {
+            let path = candidate_dir.path().join("_normalized.png");
+            match work(1).and_then(|_unit| write_fast_png(original, &path, metadata_payload)) {
+                Ok(()) => Some(path),
+                Err(error) => {
+                    report.errors.push(format!("{error:#}"));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let pnm_source = if needs_pnm {
+            let extension = match **original {
+                image::DynamicImage::ImageLuma8(_) => "pgm",
+                image::DynamicImage::ImageRgb8(_) => "ppm",
+                _ => "pam",
+            };
+            let path = candidate_dir.path().join(format!("_source.{extension}"));
+            match work(1).and_then(|_unit| write_pnm(original, &path)) {
+                Ok(()) => Some(path),
                 Err(error) => {
                     report.errors.push(format!("{error:#}"));
                     return None;
@@ -638,33 +758,64 @@ impl Optimizer {
             None
         };
         report.timings.normalize_ms = Some(normalize_start.elapsed().as_millis() as u64);
-        // Tools run in their own folder and read a leading `-` as an option,
-        // so the input they are given is absolute.
-        let absolute_input = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+
+        self.image_encode_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                encode_meta_key,
+                ImageEncodeMeta {
+                    pnm_source: pnm_source.clone(),
+                    raw_jpeg_source: raw_jpeg_source.clone(),
+                    is_photo,
+                    strip_exif_in_tool,
+                },
+            );
+
         let cache_lookup_start = Instant::now();
+        let cache_hash_source = normalized_path
+            .as_deref()
+            .or_else(|| {
+                needs_normalized_source
+                    .then_some(pnm_source.as_deref())
+                    .flatten()
+            })
+            .unwrap_or(&absolute_input);
         let cache_source_hash = self.cache.as_ref().and_then(|cache| {
-            cache
-                .source_hash(encoder_source(&normalized, &absolute_input))
-                .ok()
+            let mut hash = cache.source_hash(cache_hash_source).ok()?;
+            // PNM carries no metadata, so mix metadata and strip policy into the
+            // hash when PNM stands in for a normalized PNG.
+            if normalized_path.is_none()
+                && pnm_source.as_deref() == Some(cache_hash_source)
+                && (!metadata_payload.is_empty() || strip_exif_in_tool)
+            {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(hash.as_bytes());
+                hasher.update(&[u8::from(strip_exif_in_tool)]);
+                if let Some(icc) = &metadata_payload.icc_profile {
+                    hasher.update(&(icc.len() as u64).to_le_bytes());
+                    hasher.update(icc);
+                }
+                if let Some(exif) = &metadata_payload.exif_metadata {
+                    hasher.update(&(exif.len() as u64).to_le_bytes());
+                    hasher.update(exif);
+                }
+                hash = hasher.finalize().to_hex().to_string();
+            }
+            Some(hash)
         });
         report.timings.cache_lookup_ms = Some(cache_lookup_start.elapsed().as_millis() as u64);
-        let candidate_dir = match tempfile::tempdir() {
-            Ok(dir) => dir,
-            Err(error) => {
-                report.errors.push(format!("{error:#}"));
-                return None;
-            }
-        };
+
         let mut temp_usage = TempUsageGuard::new(
             Arc::clone(&self.run_temp_usage),
             Arc::clone(&self.temp_gate),
         );
         let external_metric_prepare_start = Instant::now();
         let external_metric_original = if self.use_ssimulacra2 && !self.ssimulacra2_in_process {
-            match &normalized {
+            match &normalized_path {
                 // Images this size are scored as they are, so a normalized PNG
                 // without metadata already holds the metric original.
-                Some((_, path))
+                Some(path)
                     if metadata_payload.is_empty()
                         && original.width() as u64 * original.height() as u64
                             <= FULL_SIZE_METRIC_PIXELS =>
@@ -689,7 +840,7 @@ impl Optimizer {
         };
         if self.ssimulacra2_in_process
             && self.scores_ssimulacra2(original.width(), original.height())
-            && let Err(error) = self.prepare_ssimulacra2_reference(original)
+            && let Err(error) = self.prepare_ssimulacra2_reference(original, *has_alpha)
         {
             report.errors.push(format!(
                 "preparing the SSIMULACRA2 reference failed: {error:#}"
@@ -715,9 +866,12 @@ impl Optimizer {
         }
         Some(Workspace {
             temp_usage,
+            _encode_meta,
             candidate_dir,
-            normalized,
+            normalized_path,
             absolute_input,
+            raw_jpeg_source,
+            is_photo,
             cache_source_hash,
             external_metric_original,
         })

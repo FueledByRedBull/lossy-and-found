@@ -11,8 +11,8 @@ by one person; reports are handled on a best-effort basis.
 
 ## Supported versions
 
-Only the latest commit on the default branch is supported. The project is at
-version 0.1.0 and has no stable releases yet.
+Only the latest release and the default branch are supported (currently the 0.2.x
+pre-1.0 line).
 
 ## What is in scope
 

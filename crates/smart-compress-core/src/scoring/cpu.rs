@@ -1,10 +1,13 @@
-use std::{ops::Deref, sync::OnceLock};
+use std::{
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use fast_ssim2::Ssimulacra2Reference;
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use smart_compress_metrics::{MetricError, QualityScore, score_rgba};
 
-use super::dimensions::bounded_metric_dimensions;
+use super::{GpuSsim2Reference, dimensions::bounded_metric_dimensions};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuRayonBackend;
@@ -53,6 +56,7 @@ pub struct OriginalImage {
     full: OnceLock<RgbaImage>,
     metric: OnceLock<RgbaImage>,
     ssimulacra2: OnceLock<Ssimulacra2Reference>,
+    gpu_ssim2: OnceLock<Arc<GpuSsim2Reference>>,
 }
 
 impl From<DynamicImage> for OriginalImage {
@@ -62,6 +66,7 @@ impl From<DynamicImage> for OriginalImage {
             full: OnceLock::new(),
             metric: OnceLock::new(),
             ssimulacra2: OnceLock::new(),
+            gpu_ssim2: OnceLock::new(),
         }
     }
 }
@@ -85,6 +90,14 @@ impl OriginalImage {
 
     pub fn set_ssimulacra2_reference(&self, reference: Ssimulacra2Reference) {
         let _ = self.ssimulacra2.set(reference);
+    }
+
+    pub fn gpu_ssim2_reference(&self) -> Option<&GpuSsim2Reference> {
+        self.gpu_ssim2.get().map(Arc::as_ref)
+    }
+
+    pub fn set_gpu_ssim2_reference(&self, reference: Arc<GpuSsim2Reference>) {
+        let _ = self.gpu_ssim2.set(reference);
     }
 
     /// The buffer candidates are compared against: the full one, or its
@@ -120,11 +133,35 @@ pub(super) fn metric_level(image: &DynamicImage, original_dimensions: (u32, u32)
     // `report::METRIC_COLOR_SPACE` names this policy.
     let (width, height) = original_dimensions;
     let (metric_width, metric_height) = bounded_metric_dimensions(width, height);
-    let rgba = image.to_rgba8();
-    if (metric_width, metric_height) != (width, height) {
-        box_downsample(&rgba, metric_width, metric_height)
-    } else {
-        rgba
+    if (metric_width, metric_height) == (width, height) {
+        return image.to_rgba8();
+    }
+    // Downsample directly from native 8-bit layouts to avoid an ~800 MB
+    // intermediate `to_rgba8()` allocation on 200 MP sources.
+    match image {
+        DynamicImage::ImageRgba8(rgba) => box_downsample(rgba, metric_width, metric_height),
+        DynamicImage::ImageRgb8(rgb) => box_downsample_to_rgba::<3>(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            metric_width,
+            metric_height,
+        ),
+        DynamicImage::ImageLuma8(luma) => box_downsample_to_rgba::<1>(
+            luma.as_raw(),
+            luma.width(),
+            luma.height(),
+            metric_width,
+            metric_height,
+        ),
+        DynamicImage::ImageLumaA8(lumaa) => box_downsample_to_rgba::<2>(
+            lumaa.as_raw(),
+            lumaa.width(),
+            lumaa.height(),
+            metric_width,
+            metric_height,
+        ),
+        _ => box_downsample(&image.to_rgba8(), metric_width, metric_height),
     }
 }
 
@@ -134,12 +171,22 @@ pub(super) fn metric_level(image: &DynamicImage, original_dimensions: (u32, u32)
 /// never empty and never reaches past the image edge. The GPU transform
 /// shader computes exactly this, so reduced levels match bit for bit.
 pub(crate) fn box_downsample(source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    use rayon::prelude::*;
-
     let (source_width, source_height) = source.dimensions();
     if (source_width, source_height) == (width, height) || width == 0 || height == 0 {
         return source.clone();
     }
+    box_downsample_to_rgba::<4>(source.as_raw(), source_width, source_height, width, height)
+}
+
+fn box_downsample_to_rgba<const CHANNELS: usize>(
+    raw: &[u8],
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    height: u32,
+) -> RgbaImage {
+    use rayon::prelude::*;
+
     let span = |index: u32, source: u32, output: u32| {
         let start = (u64::from(index) * u64::from(source) / u64::from(output)) as usize;
         let end = ((u64::from(index) + 1) * u64::from(source)).div_ceil(u64::from(output)) as usize;
@@ -148,26 +195,56 @@ pub(crate) fn box_downsample(source: &RgbaImage, width: u32, height: u32) -> Rgb
     let columns = (0..width)
         .map(|x| span(x, source_width, width))
         .collect::<Vec<_>>();
-    let raw = source.as_raw();
-    let stride = source_width as usize * 4;
+    let stride = source_width as usize * CHANNELS;
     let mut reduced = vec![0_u8; width as usize * height as usize * 4];
     reduced
         .par_chunks_exact_mut(width as usize * 4)
         .enumerate()
         .for_each(|(y, row)| {
             let (top, bottom) = span(y as u32, source_height, height);
-            for (pixel, (left, right)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-                let mut sums = [0_u64; 4];
+            for (pixel, &(left, right)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                let mut sums = [0_u64; CHANNELS];
                 for line in raw[top * stride..bottom * stride].chunks_exact(stride) {
-                    for source_pixel in line[left * 4..right * 4].as_chunks::<4>().0 {
-                        for (sum, channel) in sums.iter_mut().zip(source_pixel) {
-                            *sum += u64::from(*channel);
+                    for source_pixel in line[left * CHANNELS..right * CHANNELS]
+                        .as_chunks::<CHANNELS>()
+                        .0
+                    {
+                        for (sum, &channel) in sums.iter_mut().zip(source_pixel) {
+                            *sum += u64::from(channel);
                         }
                     }
                 }
                 let count = ((bottom - top) * (right - left)) as u64;
-                for (channel, sum) in pixel.iter_mut().zip(sums) {
-                    *channel = ((sum + count / 2) / count) as u8;
+                let half = count / 2;
+                let avg = |sum: u64| ((sum + half) / count) as u8;
+                match CHANNELS {
+                    4 => {
+                        pixel[0] = avg(sums[0]);
+                        pixel[1] = avg(sums[1]);
+                        pixel[2] = avg(sums[2]);
+                        pixel[3] = avg(sums[3]);
+                    }
+                    3 => {
+                        pixel[0] = avg(sums[0]);
+                        pixel[1] = avg(sums[1]);
+                        pixel[2] = avg(sums[2]);
+                        pixel[3] = 255;
+                    }
+                    2 => {
+                        let l = avg(sums[0]);
+                        pixel[0] = l;
+                        pixel[1] = l;
+                        pixel[2] = l;
+                        pixel[3] = avg(sums[1]);
+                    }
+                    1 => {
+                        let l = avg(sums[0]);
+                        pixel[0] = l;
+                        pixel[1] = l;
+                        pixel[2] = l;
+                        pixel[3] = 255;
+                    }
+                    _ => unreachable!(),
                 }
             }
         });

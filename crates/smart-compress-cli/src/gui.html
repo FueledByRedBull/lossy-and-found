@@ -292,6 +292,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px soli
         <select name="metric" data-flag="--metric" data-default="auto">
           <option value="auto">Automatic: SSIMULACRA2 when installed</option>
           <option value="ssimulacra2">SSIMULACRA2 (perceptual)</option>
+          <option value="ssimulacra2-inprocess">SSIMULACRA2 in-process (perceptual, no tool needed)</option>
           <option value="builtin">Built-in score (faster, less accurate)</option>
         </select>
       </label>
@@ -343,7 +344,15 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px soli
         <label class="field"><span>Time per image (s)</span><input type="number" name="max_image_time_seconds" data-flag="--max-image-time-seconds" min="1" step="1" placeholder="No limit"></label>
         <label class="field"><span>Temp disk per image (MB)</span><input type="number" name="max_temp" data-flag="--max-temp-bytes" data-scale="1048576" min="1" step="1" placeholder="No limit"></label>
         <label class="field"><span>Temp disk per run (MB)</span><input type="number" name="max_run_temp" data-flag="--max-run-temp-bytes" data-scale="1048576" min="1" step="1" placeholder="No limit"></label>
+        <label class="field"><span>Memory budget (GiB)</span><input type="number" name="max_memory" data-flag="--max-memory-bytes" data-scale="1073741824" min="1" step="0.5" placeholder="Two thirds of RAM"></label>
       </div>
+      <label class="field"><span>Quality search</span>
+        <select name="search" data-flag="--search" data-default="adaptive">
+          <option value="adaptive" selected>Adaptive (default, fastest)</option>
+          <option value="staged">Staged</option>
+          <option value="predicted">Predicted (experimental, photos with SSIMULACRA2)</option>
+        </select>
+      </label>
       <p class="hint">Setting a temp-disk budget encodes candidates one at a time so the budget can stop the search early.</p>
       <label class="check"><input type="checkbox" name="verbose" data-flag="--verbose" data-kind="switch"><span>Score every candidate, even ones that cannot win</span></label>
     </div>
@@ -369,7 +378,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px soli
     <summary>Input limits</summary>
     <div class="inner">
       <div class="pair">
-        <label class="field"><span>Megapixels</span><input type="number" name="max_pixels" data-flag="--max-pixels" data-scale="1000000" min="1" step="1" placeholder="100"></label>
+        <label class="field"><span>Megapixels</span><input type="number" name="max_pixels" data-flag="--max-pixels" data-scale="1000000" min="1" step="1" placeholder="250"></label>
         <label class="field"><span>File size (MB)</span><input type="number" name="max_input" data-flag="--max-input-bytes" data-scale="1048576" min="1" step="1" placeholder="2048"></label>
         <label class="field"><span>Width (px)</span><input type="number" name="max_width" data-flag="--max-width" min="1" step="1" placeholder="100000"></label>
         <label class="field"><span>Height (px)</span><input type="number" name="max_height" data-flag="--max-height" min="1" step="1" placeholder="100000"></label>
@@ -452,6 +461,7 @@ const PRESET_MEANING = { strict: "Visually lossless: no difference even when fli
 let items = [];
 let info = null;
 let running = false;
+let pollFailures = 0;
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -490,7 +500,9 @@ function duration(ms) {
 }
 const baseName = (path) => path.split(/[\\/]/).pop();
 const dirName = (path) => path.replace(/[\\/][^\\/]*$/, "");
+const normPath = (path) => path.replace(/\\/g, "/").toLowerCase();
 const fileUrl = (path) => "/api/file?t=" + encodeURIComponent(TOKEN) + "&path=" + encodeURIComponent(path);
+const thumbUrl = (path, max = 160) => "/api/thumb?t=" + encodeURIComponent(TOKEN) + "&path=" + encodeURIComponent(path) + "&max=" + max;
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -514,7 +526,16 @@ $("#toast-close").onclick = () => ($("#toast").className = "");
 
 /* ---------- queue ---------- */
 async function addPaths(paths, dropped = false) {
-  const fresh = paths.map((p) => p.trim().replace(/^"|"$/g, "")).filter((p) => p && !items.some((item) => item.path === p));
+  const seen = new Set(items.map((item) => normPath(item.path)));
+  const fresh = [];
+  for (const raw of paths) {
+    const p = raw.trim().replace(/^"|"$/g, "");
+    if (!p) continue;
+    const key = normPath(p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fresh.push(p);
+  }
   if (!fresh.length) return;
   const stats = await api("/api/stat", { paths: fresh });
   const rejected = stats.filter((s) => s.kind === "missing" || s.kind === "unsupported" || s.kind === "remote");
@@ -543,8 +564,8 @@ function renderQueue() {
   } else {
     queue.append(el("ul", { class: "list" }, items.map((item) => {
       const thumb = el("div", { class: "thumb" });
-      if (item.kind === "file" && item.size <= THUMB_LIMIT) thumb.append(el("img", { src: fileUrl(item.path), alt: "", loading: "lazy", decoding: "async" }));
-      else thumb.append(icon(item.kind === "dir" ? "folder" : "image"));
+      if (item.kind === "file") thumb.append(el("img", { src: thumbUrl(item.path, 160), alt: "", loading: "lazy", decoding: "async" }));
+      else thumb.append(icon("folder"));
       return el("li", { class: "item" }, thumb,
         el("div", {}, el("div", { class: "name", text: baseName(item.path) }), el("div", { class: "path muted small", text: item.dropped ? "Dropped copy" : dirName(item.path), title: item.path })),
         el("span", { class: "muted", text: item.kind === "dir" ? item.count + " images, with subfolders" : bytes(item.size) }),
@@ -637,7 +658,9 @@ function refresh() {
   const f = form.elements;
   $("#bg-field").hidden = f.alpha.value !== "flatten";
   $("#formats").style.display = f.custom_formats.checked ? "" : "none";
-  const perceptual = f.metric.value === "ssimulacra2" || (f.metric.value === "auto" && (!info || info.tools.ssimulacra2.enabled));
+  const perceptual = f.metric.value === "ssimulacra2"
+    || f.metric.value === "ssimulacra2-inprocess"
+    || f.metric.value === "auto";
   const floor = f.min_quality.value || PRESET_FLOOR[perceptual][f.preset.value];
   $("#preset-hint").textContent = (f.min_quality.value ? "Custom floor: " : PRESET_MEANING[f.preset.value] + " ") + "Keeps the smallest file scoring at least " + floor + (perceptual ? " on SSIMULACRA2." : " on the built-in score.");
   const oneFile = items.length === 1 && items[0].kind === "file";
@@ -710,6 +733,7 @@ $("#run").onclick = async () => {
     $("#status-line").textContent = "Starting…";
     $("#progress").removeAttribute("value");
     setRunning(true);
+    pollFailures = 0;
     poll();
   } catch (error) { fail(error); }
 };
@@ -717,8 +741,17 @@ $("#cancel").onclick = () => { $("#status-line").textContent = "Cancelling: stop
 
 async function poll() {
   let status;
-  try { status = await api("/api/status"); }
-  catch (error) { fail(new Error("Lost contact with smart-compress. Is it still running in its terminal window?")); setRunning(false); return; }
+  try { status = await api("/api/status"); pollFailures = 0; }
+  catch (error) {
+    pollFailures++;
+    if (pollFailures < 5) {
+      setTimeout(poll, Math.min(3000, 300 * Math.pow(2, pollFailures - 1)));
+      return;
+    }
+    fail(new Error("Lost contact with smart-compress. Is it still running in its terminal window?"));
+    setRunning(false);
+    return;
+  }
   if (status.running) {
     const progress = $("#progress");
     if (status.total) {
@@ -761,10 +794,9 @@ function renderResults(report, elapsed) {
     const skipped = image.outcome === "skipped";
     const saved = image.saved_bytes;
     if (winner && image.output) { before += image.original_size; after += winner.size_bytes; written++; }
-    const percent = winner && image.original_size ? Math.round((1 - winner.size_bytes / image.original_size) * 100) : 0;
+    const percent = winner && image.original_size > 0 ? Math.round((1 - winner.size_bytes / image.original_size) * 100) : 0;
     const thumb = el("div", { class: "thumb" });
-    if (image.original_size <= THUMB_LIMIT) thumb.append(el("img", { src: fileUrl(image.input), alt: "", loading: "lazy", decoding: "async" }));
-    else thumb.append(icon("image"));
+    thumb.append(el("img", { src: thumbUrl(image.input, 160), alt: "", loading: "lazy", decoding: "async" }));
     let middle;
     if (skipped) middle = el("div", { class: "muted small", text: "Skipped: the output already exists and overwriting is off." });
     else if (kept) middle = el("div", { class: "muted small", text: "Original kept: no format scored high enough while being smaller. Lower the quality floor or raise the search effort to try harder." });
@@ -790,7 +822,8 @@ function renderResults(report, elapsed) {
   $("#results-block").hidden = false;
   const count = (outcome) => report.reports.filter((r) => r.outcome === outcome).length;
   const failures = count("failed"), unchanged = count("kept"), skippedCount = count("skipped");
-  const summary = written ? written + (written === 1 ? " file" : " files") + " written · " + bytes(before) + " → " + bytes(after) + " (" + Math.round((1 - after / before) * 100) + "% smaller)" : report.reports.every((r) => r.dry_run) ? report.reports.length + " analyzed, nothing written" : "Nothing written";
+  const totalPct = before > 0 ? Math.round((1 - after / before) * 100) : 0;
+  const summary = written ? written + (written === 1 ? " file" : " files") + " written · " + bytes(before) + " → " + bytes(after) + " (" + totalPct + "% smaller)" : report.reports.every((r) => r.dry_run) ? report.reports.length + " analyzed, nothing written" : "Nothing written";
   const tail = (unchanged > 0 ? " · " + unchanged + " kept as original" : "") + (skippedCount ? " · " + skippedCount + " skipped" : "") + (failures ? " · " + failures + " failed" : "");
   $("#results-summary").textContent = summary + tail + " · " + duration(elapsed);
   $("#status-line").textContent = (failures ? failures + " of " + report.reports.length + " failed. " : "Done. ") + summary + tail + ".";
@@ -800,11 +833,13 @@ function renderResults(report, elapsed) {
 }
 function fillDetail(detail, image, winner, gpuWarnings) {
   if (winner && image.output) {
-    const viewable = !/\.jxl$/i.test(image.output) && image.original_size <= 4 * THUMB_LIMIT;
+    const viewable = !/\.jxl$/i.test(image.output);
     if (viewable && image.probe) {
+      const beforeSrc = image.original_size > THUMB_LIMIT ? thumbUrl(image.input, 1600) : fileUrl(image.input);
+      const afterSrc = winner.size_bytes > THUMB_LIMIT ? thumbUrl(image.output, 1600) : fileUrl(image.output);
       const compare = el("div", { class: "compare", style: "aspect-ratio:" + image.probe.width + "/" + image.probe.height + ";max-width:min(720px,calc(68vh*" + (image.probe.width / image.probe.height).toFixed(4) + "))" },
-        el("img", { src: fileUrl(image.input), alt: "Original", loading: "lazy" }),
-        el("img", { class: "after", src: fileUrl(image.output), alt: "Compressed result", loading: "lazy" }),
+        el("img", { src: beforeSrc, alt: "Original", loading: "lazy" }),
+        el("img", { class: "after", src: afterSrc, alt: "Compressed result", loading: "lazy" }),
         el("div", { class: "divider" }), el("span", { class: "tag l", text: "Original" }), el("span", { class: "tag r", text: "Compressed" }));
       const slider = el("input", { type: "range", min: 0, max: 100, value: 50, "aria-label": "Comparison position: original on the left, compressed on the right" });
       slider.addEventListener("input", () => compare.style.setProperty("--split", slider.value + "%"));
@@ -815,7 +850,7 @@ function fillDetail(detail, image, winner, gpuWarnings) {
     }
     detail.append(el("div", { class: "row" },
       el("button", { type: "button", onclick: () => api("/api/open", { path: image.output }).catch(fail) }, icon("open"), "Show in folder"),
-      el("span", { class: "muted small", text: "Score " + (winner.quality ? winner.quality.overall.toFixed(1) : "–") + (image.min_quality != null ? " (floor " + image.min_quality + ", " + (image.quality_metric === "ssimulacra2" ? "SSIMULACRA2" : "built-in score") + ")" : "") + " · " + duration(Number(image.timings.total_ms)) })));
+      el("span", { class: "muted small", text: "Score " + (winner.quality ? winner.quality.overall.toFixed(1) : "–") + (image.min_quality != null ? " (floor " + image.min_quality + ", " + (image.quality_metric && image.quality_metric.startsWith("ssimulacra2") ? "SSIMULACRA2" : "built-in score") + ")" : "") + " · " + duration(Number(image.timings.total_ms)) })));
   }
   const notes = [...(image.warnings || []), ...gpuWarnings];
   if (notes.length) detail.append(el("p", { class: "warn small", text: notes.join(" · ") }));
@@ -836,11 +871,10 @@ function fillDetail(detail, image, winner, gpuWarnings) {
 // Lets a windowed panel shut its server down when the window closes, and
 // keeps it alive while the window is merely idle.
 addEventListener("pagehide", () => navigator.sendBeacon("/api/bye?t=" + encodeURIComponent(TOKEN), new Blob(["{}"], { type: "application/json" })));
-setInterval(() => { if (!running) api("/api/status").catch(() => {}); }, 30000);
+setInterval(() => { if (!running) api("/api/ping").catch(() => {}); }, 30000);
 
 /* ---------- start ---------- */
 (async () => {
-  restore();
   renderQueue();
   try {
     info = await api("/api/info");
@@ -849,7 +883,6 @@ setInterval(() => { if (!running) api("/api/status").catch(() => {}); }, 30000);
     return;
   }
   const f = form.elements;
-  if (!f.workers.value) f.workers.value = info.workers;
   f.workers.dataset.default = info.workers;
   f.workers.placeholder = info.workers;
   const tools = info.tools;
@@ -864,9 +897,10 @@ setInterval(() => { if (!running) api("/api/status").catch(() => {}); }, 30000);
   $("#env").textContent = "v" + info.version + " · working in " + info.cwd;
   if (!info.native_dialogs) $$("[data-pick], [data-browse]").forEach((b) => (b.hidden = true));
   restore();
+  if (!f.workers.value) f.workers.value = info.workers;
   refresh();
   const status = await api("/api/status").catch(() => null);
-  if (status && status.running) { setRunning(true); poll(); }
+  if (status && status.running) { setRunning(true); pollFailures = 0; poll(); }
   else if (status && status.report) { $("#status-line").dataset.done = "1"; renderResults(status.report, status.elapsed_ms); }
 })();
 </script>

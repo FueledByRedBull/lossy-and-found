@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use image::{
     DynamicImage, ImageEncoder,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType, PngEncoder},
+    },
 };
 use tempfile::TempDir;
 
@@ -18,7 +21,10 @@ use crate::{
     icc::{icc_color_space, icc_is_plain_srgb},
     process::{ProcessFailure, ProcessFailureKind, run_command, work_unit},
     tools::ToolInventory,
-    types::{Codec, EncodeError, EncodeJob, EncodedArtifact, EncoderSettings, MetadataPayload},
+    types::{
+        Codec, EncodeError, EncodeHints, EncodeJob, EncodedArtifact, EncoderSettings,
+        MetadataPayload,
+    },
 };
 
 pub struct EncoderBackend {
@@ -35,6 +41,14 @@ impl EncoderBackend {
     }
 
     pub fn encode(&self, job: EncodeJob<'_>) -> Result<EncodedArtifact> {
+        self.encode_with_hints(job, &EncodeHints::default())
+    }
+
+    pub fn encode_with_hints(
+        &self,
+        job: EncodeJob<'_>,
+        hints: &EncodeHints,
+    ) -> Result<EncodedArtifact> {
         if job.has_alpha && !job.codec.supports_alpha() {
             return Err(anyhow!(EncodeError::Failed {
                 codec: job.codec,
@@ -44,10 +58,10 @@ impl EncoderBackend {
 
         match job.codec {
             Codec::Png => self.encode_png(job),
-            Codec::Jpeg => self.encode_jpeg(job),
+            Codec::Jpeg => self.encode_jpeg(job, hints),
             Codec::Webp => self.encode_webp(job),
-            Codec::Avif => self.encode_avif(job),
-            Codec::Jxl => self.encode_jxl(job),
+            Codec::Avif => self.encode_avif(job, hints),
+            Codec::Jxl => self.encode_jxl(job, hints),
         }
     }
 
@@ -94,17 +108,22 @@ impl EncoderBackend {
             return artifact(job, "pngquant", start.elapsed(), Vec::new());
         }
 
+        let will_run_oxipng = job.metadata.is_empty()
+            && self.tools.oxipng.enabled
+            && self.tools.oxipng.path.is_some();
         {
             let _unit = work_unit(job.timeout)?;
-            write_png(job.output_path, job.original, job.metadata)?;
+            if will_run_oxipng {
+                write_fast_png(job.original, job.output_path, job.metadata)?;
+            } else {
+                write_png(job.output_path, job.original, job.metadata)?;
+            }
         }
 
         let mut warnings = Vec::new();
         if !job.metadata.is_empty() {
             warnings.push("oxipng skipped to preserve embedded metadata".to_string());
-        } else if self.tools.oxipng.enabled
-            && let Some(path) = &self.tools.oxipng.path
-        {
+        } else if will_run_oxipng && let Some(path) = &self.tools.oxipng.path {
             let result = run_command(
                 path,
                 &[
@@ -127,29 +146,47 @@ impl EncoderBackend {
         artifact(job, "native-png+optional-oxipng", start.elapsed(), warnings)
     }
 
-    fn encode_jpeg(&self, job: EncodeJob<'_>) -> Result<EncodedArtifact> {
+    fn encode_jpeg(&self, job: EncodeJob<'_>, hints: &EncodeHints) -> Result<EncodedArtifact> {
+        check_max_dimension(job.codec, job.original)?;
         let EncoderSettings::Quality { quality, .. } = job.settings else {
             return Err(anyhow!("JPEG requires quality settings"));
         };
 
         let start = Instant::now();
-        // cjpegli carries the ICC profile over from the normalized PNG but
-        // cannot attach EXIF, so retained EXIF needs the native encoder.
+        // cjpegli carries the ICC profile over from the normalized PNG (or via
+        // `-x icc_pathname` for PNM input) but cannot attach EXIF, so retained
+        // EXIF needs the native encoder.
         let mut warnings = Vec::new();
         if job.metadata.exif_metadata.is_none()
             && let Some(path) = &self.tools.cjpegli.path
         {
-            match run_command(
-                path,
-                &[
-                    job.normalized_png.as_os_str().to_os_string(),
-                    job.output_path.as_os_str().to_os_string(),
-                    OsString::from(format!("--quality={quality}")),
-                    OsString::from("--progressive_level=2"),
-                ],
-                job.timeout,
-                1,
-            ) {
+            let mut temp_meta: Option<TempDir> = None;
+            let input_path = hints.pnm_source.as_deref().unwrap_or(job.normalized_png);
+            let mut args = vec![
+                input_path.as_os_str().to_os_string(),
+                job.output_path.as_os_str().to_os_string(),
+                OsString::from(format!("--quality={quality}")),
+                OsString::from("--progressive_level=2"),
+            ];
+            if hints.is_photo && quality < 90 && job.original.color().has_color() {
+                args.push(OsString::from("--chroma_subsampling=420"));
+            }
+            if hints.pnm_source.is_some()
+                && let Some(icc_profile) = job.metadata.icc_profile.as_deref()
+            {
+                let dir = tempfile::tempdir()?;
+                let icc_path = dir.path().join("profile.icc");
+                fs::write(&icc_path, icc_profile)
+                    .with_context(|| format!("writing {}", icc_path.display()))?;
+                args.push(OsString::from("-x"));
+                let mut hint = OsString::from("icc_pathname=");
+                hint.push(icc_path.as_os_str());
+                args.push(hint);
+                temp_meta = Some(dir);
+            }
+            let run = run_command(path, &args, job.timeout, 1);
+            drop(temp_meta);
+            match run {
                 Ok(()) => return artifact(job, "cjpegli", start.elapsed(), Vec::new()),
                 Err(error) if cancellation_requested() => return Err(error),
                 // cjpegli refuses inputs it cannot interpret, such as a
@@ -190,6 +227,7 @@ impl EncoderBackend {
     }
 
     fn encode_webp(&self, job: EncodeJob<'_>) -> Result<EncodedArtifact> {
+        check_max_dimension(job.codec, job.original)?;
         let Some(path) = &self.tools.cwebp.path else {
             return Err(anyhow!(EncodeError::Unavailable(Codec::Webp)));
         };
@@ -197,15 +235,17 @@ impl EncoderBackend {
         let mut args = Vec::new();
         match job.settings {
             EncoderSettings::Lossless => {
-                args.push(OsString::from("-lossless"));
-                args.push(OsString::from("-m"));
-                args.push(OsString::from("4"));
+                args.push(OsString::from("-z"));
+                args.push(OsString::from("3"));
             }
             EncoderSettings::Quality { quality, effort } => {
                 args.push(OsString::from("-q"));
                 args.push(OsString::from(quality.to_string()));
                 args.push(OsString::from("-m"));
                 args.push(OsString::from(effort.to_string()));
+                if effort >= 6 {
+                    args.push(OsString::from("-af"));
+                }
             }
             EncoderSettings::Palette { .. } => {
                 return Err(anyhow!("WebP does not use palette settings"));
@@ -244,12 +284,13 @@ impl EncoderBackend {
         artifact(job, "cwebp", start.elapsed(), warnings)
     }
 
-    fn encode_avif(&self, job: EncodeJob<'_>) -> Result<EncodedArtifact> {
+    fn encode_avif(&self, job: EncodeJob<'_>, hints: &EncodeHints) -> Result<EncodedArtifact> {
         let Some(path) = &self.tools.avifenc.path else {
             return Err(anyhow!(EncodeError::Unavailable(Codec::Avif)));
         };
 
         let mut args = Vec::new();
+        let is_lossless = matches!(job.settings, EncoderSettings::Lossless);
         match job.settings {
             EncoderSettings::Lossless => args.push(OsString::from("--lossless")),
             EncoderSettings::Quality { quality, effort } => {
@@ -257,16 +298,45 @@ impl EncoderBackend {
                 args.push(OsString::from(quality.to_string()));
                 args.push(OsString::from("--speed"));
                 args.push(OsString::from(effort.to_string()));
+                // avifenc silently encodes PNG inputs as YUV 4:4:4 by default,
+                // which is much slower and larger than 4:2:0 for photos.
+                if !job.has_alpha {
+                    if !job.original.color().has_color() {
+                        args.push(OsString::from("-y"));
+                        args.push(OsString::from("400"));
+                    } else if hints.is_photo {
+                        args.push(OsString::from("-y"));
+                        args.push(OsString::from("420"));
+                    }
+                    let is_8bit = job.original.color().bytes_per_pixel()
+                        == job.original.color().channel_count();
+                    if hints.avif_10bit && is_8bit {
+                        args.push(OsString::from("-d"));
+                        args.push(OsString::from("10"));
+                    }
+                }
             }
             EncoderSettings::Palette { .. } => {
                 return Err(anyhow!("AVIF does not use palette settings"));
             }
         }
+        if hints.strip_exif_in_tool {
+            args.push(OsString::from("--ignore-exif"));
+            args.push(OsString::from("--ignore-xmp"));
+        }
+        if hints.strip_icc_in_tool {
+            args.push(OsString::from("--ignore-icc"));
+        }
         // One job produces a different bitstream than two or more, so stay
         // at two or above to keep results independent of the thread budget.
         args.push(OsString::from("-j"));
         args.push(OsString::from(job.threads.max(2).to_string()));
-        args.push(job.normalized_png.as_os_str().to_os_string());
+        let input_path = if !is_lossless && let Some(raw_jpg) = hints.raw_jpeg_source.as_deref() {
+            raw_jpg
+        } else {
+            job.normalized_png
+        };
+        args.push(input_path.as_os_str().to_os_string());
         args.push(job.output_path.as_os_str().to_os_string());
 
         let start = Instant::now();
@@ -274,18 +344,34 @@ impl EncoderBackend {
         artifact(job, "avifenc", start.elapsed(), Vec::new())
     }
 
-    fn encode_jxl(&self, job: EncodeJob<'_>) -> Result<EncodedArtifact> {
+    fn encode_jxl(&self, job: EncodeJob<'_>, hints: &EncodeHints) -> Result<EncodedArtifact> {
         let Some(path) = &self.tools.cjxl.path else {
             return Err(anyhow!(EncodeError::Unavailable(Codec::Jxl)));
         };
 
         let mut args = Vec::new();
-        match job.settings {
+        let mut temp_meta: Option<TempDir> = None;
+        let input_path = match job.settings {
             EncoderSettings::Lossless => {
                 // Without an explicit distance cjxl encodes lossily at d=1.
                 args.push(OsString::from("-d"));
                 args.push(OsString::from("0"));
-                args.push(OsString::from("--lossless_jpeg=0"));
+                if let Some(raw_jpg) = hints.raw_jpeg_source.as_deref() {
+                    args.push(OsString::from("--lossless_jpeg=1"));
+                    if hints.strip_exif_in_tool {
+                        args.push(OsString::from("--allow_jpeg_reconstruction=0"));
+                        args.push(OsString::from("-x"));
+                        args.push(OsString::from("strip=exif"));
+                        args.push(OsString::from("-x"));
+                        args.push(OsString::from("strip=xmp"));
+                        args.push(OsString::from("-x"));
+                        args.push(OsString::from("strip=jumbf"));
+                    }
+                    raw_jpg
+                } else {
+                    args.push(OsString::from("--lossless_jpeg=0"));
+                    hints.pnm_source.as_deref().unwrap_or(job.normalized_png)
+                }
             }
             EncoderSettings::Quality { quality, effort } => {
                 args.push(OsString::from("-q"));
@@ -295,20 +381,51 @@ impl EncoderBackend {
                 args.push(OsString::from("--lossless_jpeg=0"));
                 args.push(OsString::from("-m"));
                 args.push(OsString::from("0"));
+                hints.pnm_source.as_deref().unwrap_or(job.normalized_png)
             }
             EncoderSettings::Palette { .. } => {
                 return Err(anyhow!("JXL does not use palette settings"));
             }
+        };
+
+        let using_pnm = hints
+            .pnm_source
+            .as_deref()
+            .is_some_and(|pnm| pnm == input_path);
+        if using_pnm && !job.metadata.is_empty() {
+            let dir = tempfile::tempdir()?;
+            if let Some(icc_profile) = job.metadata.icc_profile.as_deref() {
+                let icc_path = dir.path().join("profile.icc");
+                fs::write(&icc_path, icc_profile)
+                    .with_context(|| format!("writing {}", icc_path.display()))?;
+                args.push(OsString::from("-x"));
+                let mut hint = OsString::from("icc_pathname=");
+                hint.push(icc_path.as_os_str());
+                args.push(hint);
+            }
+            if let Some(exif_metadata) = job.metadata.exif_metadata.as_deref() {
+                let exif_path = dir.path().join("metadata.exif");
+                fs::write(&exif_path, exif_metadata)
+                    .with_context(|| format!("writing {}", exif_path.display()))?;
+                args.push(OsString::from("-x"));
+                let mut hint = OsString::from("exif=");
+                hint.push(exif_path.as_os_str());
+                args.push(hint);
+            }
+            temp_meta = Some(dir);
         }
+
         args.push(OsString::from(format!(
             "--num_threads={}",
             job.threads.max(1)
         )));
-        args.push(job.normalized_png.as_os_str().to_os_string());
+        args.push(input_path.as_os_str().to_os_string());
         args.push(job.output_path.as_os_str().to_os_string());
 
         let start = Instant::now();
-        run_command(path, &args, job.timeout, job.threads)?;
+        let run = run_command(path, &args, job.timeout, job.threads);
+        drop(temp_meta);
+        run?;
         artifact(job, "cjxl", start.elapsed(), Vec::new())
     }
 
@@ -370,13 +487,29 @@ impl EncoderBackend {
             current = staged;
         }
 
-        if current != output_path {
+        // webpmux rejects multiple `-set` flags in one invocation, so ICC and
+        // EXIF are applied in separate passes.
+        if current != output_path && fs::rename(&current, output_path).is_err() {
             fs::copy(&current, output_path).with_context(|| {
                 format!("copying WebP metadata output to {}", output_path.display())
             })?;
+            let _ = fs::remove_file(&current);
         }
         Ok(())
     }
+}
+
+fn check_max_dimension(codec: Codec, image: &DynamicImage) -> Result<()> {
+    if let Some(max) = codec.max_dimension() {
+        let (width, height) = (image.width(), image.height());
+        if width > max || height > max {
+            return Err(anyhow!(EncodeError::Declined(format!(
+                "{} supports at most {max} px per side; image is {width}x{height}",
+                codec.name()
+            ))));
+        }
+    }
+    Ok(())
 }
 
 pub fn normalized_png(
@@ -390,12 +523,157 @@ pub fn normalized_png(
 }
 
 fn write_png(path: &Path, image: &DynamicImage, metadata: &MetadataPayload) -> Result<()> {
-    let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut encoder = PngEncoder::new(file);
+    let mut writer = BufWriter::new(
+        fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+    );
+    let mut encoder = PngEncoder::new(&mut writer);
     apply_metadata(&mut encoder, metadata)?;
     image
         .write_with_encoder(encoder)
-        .with_context(|| format!("writing PNG {}", path.display()))
+        .with_context(|| format!("writing PNG {}", path.display()))?;
+    writer
+        .flush()
+        .with_context(|| format!("flushing PNG {}", path.display()))
+}
+
+/// Writes a PNG with fast compression and no row filtering for short-lived
+/// normalized inputs or files that `oxipng` will immediately recompress.
+pub fn write_fast_png(image: &DynamicImage, path: &Path, metadata: &MetadataPayload) -> Result<()> {
+    let mut writer = BufWriter::new(
+        fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+    );
+    let mut encoder =
+        PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::NoFilter);
+    apply_metadata(&mut encoder, metadata)?;
+    image
+        .write_with_encoder(encoder)
+        .with_context(|| format!("writing fast PNG {}", path.display()))?;
+    writer
+        .flush()
+        .with_context(|| format!("flushing fast PNG {}", path.display()))
+}
+
+/// Writes an uncompressed binary PNM/PAM file (`P5` for `Luma8`, `P6` for
+/// `Rgb8`, and `P7` PAM for alpha or 16-bit formats) for fast tool input.
+pub fn write_pnm(image: &DynamicImage, path: &Path) -> Result<()> {
+    let mut writer = BufWriter::new(
+        fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+    );
+    let write_pam_header = |writer: &mut BufWriter<fs::File>,
+                            width: u32,
+                            height: u32,
+                            depth: u8,
+                            maxval: u32,
+                            tupltype: &str|
+     -> Result<()> {
+        write!(
+            writer,
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {depth}\nMAXVAL {maxval}\nTUPLTYPE {tupltype}\nENDHDR\n"
+        )
+        .with_context(|| format!("writing PAM header {}", path.display()))
+    };
+    let write_u16_be =
+        |writer: &mut BufWriter<fs::File>, width: u32, depth: u8, raw: &[u16]| -> Result<()> {
+            let row_samples = width as usize * depth as usize;
+            let mut row_bytes = vec![0_u8; row_samples * 2];
+            for row in raw.chunks_exact(row_samples) {
+                for (dst, &sample) in row_bytes.as_chunks_mut::<2>().0.iter_mut().zip(row.iter()) {
+                    *dst = sample.to_be_bytes();
+                }
+                writer
+                    .write_all(&row_bytes)
+                    .with_context(|| format!("writing PAM row {}", path.display()))?;
+            }
+            Ok(())
+        };
+
+    match image {
+        DynamicImage::ImageLuma8(buf) => {
+            write!(writer, "P5\n{} {}\n255\n", buf.width(), buf.height())
+                .with_context(|| format!("writing PGM header {}", path.display()))?;
+            writer
+                .write_all(buf.as_raw())
+                .with_context(|| format!("writing PGM data {}", path.display()))?;
+        }
+        DynamicImage::ImageRgb8(buf) => {
+            write!(writer, "P6\n{} {}\n255\n", buf.width(), buf.height())
+                .with_context(|| format!("writing PPM header {}", path.display()))?;
+            writer
+                .write_all(buf.as_raw())
+                .with_context(|| format!("writing PPM data {}", path.display()))?;
+        }
+        DynamicImage::ImageLumaA8(buf) => {
+            write_pam_header(
+                &mut writer,
+                buf.width(),
+                buf.height(),
+                2,
+                255,
+                "GRAYSCALE_ALPHA",
+            )?;
+            writer
+                .write_all(buf.as_raw())
+                .with_context(|| format!("writing PAM data {}", path.display()))?;
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            write_pam_header(&mut writer, buf.width(), buf.height(), 4, 255, "RGB_ALPHA")?;
+            writer
+                .write_all(buf.as_raw())
+                .with_context(|| format!("writing PAM data {}", path.display()))?;
+        }
+        DynamicImage::ImageLuma16(buf) => {
+            write_pam_header(
+                &mut writer,
+                buf.width(),
+                buf.height(),
+                1,
+                65_535,
+                "GRAYSCALE",
+            )?;
+            write_u16_be(&mut writer, buf.width(), 1, buf.as_raw())?;
+        }
+        DynamicImage::ImageLumaA16(buf) => {
+            write_pam_header(
+                &mut writer,
+                buf.width(),
+                buf.height(),
+                2,
+                65_535,
+                "GRAYSCALE_ALPHA",
+            )?;
+            write_u16_be(&mut writer, buf.width(), 2, buf.as_raw())?;
+        }
+        DynamicImage::ImageRgb16(buf) => {
+            write_pam_header(&mut writer, buf.width(), buf.height(), 3, 65_535, "RGB")?;
+            write_u16_be(&mut writer, buf.width(), 3, buf.as_raw())?;
+        }
+        DynamicImage::ImageRgba16(buf) => {
+            write_pam_header(
+                &mut writer,
+                buf.width(),
+                buf.height(),
+                4,
+                65_535,
+                "RGB_ALPHA",
+            )?;
+            write_u16_be(&mut writer, buf.width(), 4, buf.as_raw())?;
+        }
+        other => {
+            let buf = other.to_rgba16();
+            write_pam_header(
+                &mut writer,
+                buf.width(),
+                buf.height(),
+                4,
+                65_535,
+                "RGB_ALPHA",
+            )?;
+            write_u16_be(&mut writer, buf.width(), 4, buf.as_raw())?;
+        }
+    }
+    writer
+        .flush()
+        .with_context(|| format!("flushing PNM/PAM {}", path.display()))
 }
 
 fn apply_metadata<E: ImageEncoder>(encoder: &mut E, metadata: &MetadataPayload) -> Result<()> {
