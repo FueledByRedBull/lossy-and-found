@@ -1392,7 +1392,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "smart-compress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "smart-compress-codecs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "image",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "smart-compress-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "smart-compress-metrics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "rayon",

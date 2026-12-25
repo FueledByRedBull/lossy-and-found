@@ -341,7 +341,7 @@ fn a_request_larger_than_the_budget_runs_alone() {
 }
 
 #[test]
-fn a_large_request_is_not_starved_by_small_ones() {
+fn a_small_request_backfills_without_starving_a_large_one() {
     let budget = Arc::new(Budget::new(4));
     let order = Arc::new(Mutex::new(Vec::new()));
     let holder = budget.acquire_unless(3, None, || false).unwrap();
@@ -355,20 +355,108 @@ fn a_large_request_is_not_starved_by_small_ones() {
     while budget.lock().queue.is_empty() {
         thread::sleep(Duration::from_millis(5));
     }
-    // One unit is free, but the large request is ahead in line.
-    let small = {
+    // Up to 4 small requests may backfill while 1 unit is free.
+    for index in 0..4 {
+        let permit = budget
+            .acquire_unless(1, Some(Instant::now() + Duration::from_secs(2)), || false)
+            .unwrap_or_else(|_| panic!("small backfill {index} should succeed"));
+        order.lock().unwrap().push("small");
+        drop(permit);
+    }
+    // The 5th small request hits the anti-starvation cap and must wait behind `large`.
+    let blocked_small = {
         let (budget, order) = (budget.clone(), order.clone());
         thread::spawn(move || {
             let _permit = budget.acquire_unless(1, None, || false).unwrap();
-            order.lock().unwrap().push("small");
+            order.lock().unwrap().push("blocked-small");
         })
     };
-    thread::sleep(Duration::from_millis(150));
-    assert!(order.lock().unwrap().is_empty());
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(order.lock().unwrap().len(), 4);
     drop(holder);
     large.join().unwrap();
-    small.join().unwrap();
-    assert_eq!(*order.lock().unwrap(), ["large", "small"]);
+    blocked_small.join().unwrap();
+    assert_eq!(
+        *order.lock().unwrap(),
+        ["small", "small", "small", "small", "large", "blocked-small"]
+    );
+}
+
+#[test]
+fn codec_max_dimensions_decline_oversized_images() {
+    assert_eq!(Codec::Webp.max_dimension(), Some(16_383));
+    assert_eq!(Codec::Jpeg.max_dimension(), Some(65_535));
+    assert_eq!(Codec::Png.max_dimension(), None);
+    assert_eq!(Codec::Avif.max_dimension(), None);
+    assert_eq!(Codec::Jxl.max_dimension(), None);
+
+    let backend = EncoderBackend::new(ToolInventory::detect());
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.png");
+    let output = dir.path().join("out.webp");
+    // 16384x1 stays tiny in memory while exceeding WebP's 16383 px per-side limit.
+    let wide = image::DynamicImage::ImageRgb8(image::RgbImage::new(16_384, 1));
+    let metadata = MetadataPayload::default();
+    let error = backend
+        .encode(EncodeJob {
+            codec: Codec::Webp,
+            settings: EncoderSettings::Lossless,
+            normalized_png: &input,
+            original: &wide,
+            output_path: &output,
+            timeout: Duration::from_secs(10),
+            has_alpha: false,
+            metadata: &metadata,
+            threads: 1,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<EncodeError>(),
+            Some(EncodeError::Declined(_))
+        ),
+        "expected Declined, got {error:#}"
+    );
+}
+
+#[test]
+fn write_fast_png_and_write_pnm_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(5, 3, |x, y| {
+        image::Rgb([(x * 40) as u8, (y * 70) as u8, ((x + y) * 20) as u8])
+    }));
+    let metadata = MetadataPayload::default();
+    let fast_png = dir.path().join("fast.png");
+    write_fast_png(&rgb, &fast_png, &metadata).unwrap();
+    let decoded_png = image::open(&fast_png).unwrap().to_rgb8();
+    assert_eq!(decoded_png.as_raw(), rgb.as_rgb8().unwrap().as_raw());
+
+    let pnm = dir.path().join("img.ppm");
+    write_pnm(&rgb, &pnm).unwrap();
+    let header = fs::read(&pnm).unwrap();
+    assert!(header.starts_with(b"P6\n5 3\n255\n"));
+    assert_eq!(
+        &header[b"P6\n5 3\n255\n".len()..],
+        rgb.as_rgb8().unwrap().as_raw().as_slice()
+    );
+
+    let gray = image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(4, 2, |x, y| {
+        image::Luma([(x * 50 + y * 25) as u8])
+    }));
+    let pgm = dir.path().join("img.pgm");
+    write_pnm(&gray, &pgm).unwrap();
+    let pgm_bytes = fs::read(&pgm).unwrap();
+    assert!(pgm_bytes.starts_with(b"P5\n4 2\n255\n"));
+
+    let rgba16 = image::DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(2, 2, |x, y| {
+        image::Rgba([(x * 1000) as u16, (y * 2000) as u16, 40_000, 65_535])
+    }));
+    let pam = dir.path().join("img.pam");
+    write_pnm(&rgba16, &pam).unwrap();
+    let pam_bytes = fs::read(&pam).unwrap();
+    assert!(pam_bytes.starts_with(
+        b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+    ));
 }
 
 #[test]
@@ -599,4 +687,108 @@ fn process_runner_terminates_spawned_children() {
         );
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn avif_10bit_hint_and_webp_effort6_auto_filter() {
+    assert!(!EncodeHints::default().avif_10bit);
+    let Some(tools) = tools_or_skip(&["avifenc", "avifdec", "cwebp"]) else {
+        return;
+    };
+    let backend = EncoderBackend::new(tools.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let original = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| {
+        image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8])
+    }));
+    let metadata = MetadataPayload::default();
+    let input_png = dir.path().join("input.png");
+    write_fast_png(&original, &input_png, &metadata).unwrap();
+
+    // 10-bit AVIF encode from 8-bit opaque RGB source.
+    let avif_out = dir.path().join("out10.avif");
+    let hints = EncodeHints {
+        is_photo: true,
+        avif_10bit: true,
+        ..EncodeHints::default()
+    };
+    let artifact = backend
+        .encode_with_hints(
+            EncodeJob {
+                codec: Codec::Avif,
+                settings: EncoderSettings::Quality {
+                    quality: 75,
+                    effort: 6,
+                },
+                normalized_png: &input_png,
+                original: &original,
+                output_path: &avif_out,
+                timeout: Duration::from_secs(30),
+                has_alpha: false,
+                metadata: &metadata,
+                threads: 2,
+            },
+            &hints,
+        )
+        .unwrap();
+    assert!(artifact.size_bytes > 0);
+
+    let avifdec = tools.avifdec.path.as_deref().unwrap();
+    let info = run_process(
+        avifdec,
+        &[
+            OsString::from("--info"),
+            avif_out.as_os_str().to_os_string(),
+        ],
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info_text.contains("Bit Depth") && info_text.contains("10"),
+        "expected 10-bit AVIF info, got:\n{info_text}"
+    );
+
+    // Decoding 10-bit AVIF to Y4M retains 10-bit depth (C420p10) even if `-d 8` is passed.
+    let y4m_out = dir.path().join("out10.y4m");
+    run_process(
+        avifdec,
+        &[
+            OsString::from("-d"),
+            OsString::from("8"),
+            avif_out.as_os_str().to_os_string(),
+            y4m_out.as_os_str().to_os_string(),
+        ],
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    let y4m_head = fs::read(&y4m_out).unwrap();
+    let first_line = y4m_head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let first_line_str = String::from_utf8_lossy(first_line);
+    assert!(
+        first_line_str.contains("C420p10"),
+        "expected C420p10 Y4M header, got: {first_line_str}"
+    );
+
+    // WebP effort 6 passes `-af` and succeeds.
+    let webp_out = dir.path().join("out_e6.webp");
+    let webp_artifact = backend
+        .encode_with_hints(
+            EncodeJob {
+                codec: Codec::Webp,
+                settings: EncoderSettings::Quality {
+                    quality: 80,
+                    effort: 6,
+                },
+                normalized_png: &input_png,
+                original: &original,
+                output_path: &webp_out,
+                timeout: Duration::from_secs(30),
+                has_alpha: false,
+                metadata: &metadata,
+                threads: 2,
+            },
+            &EncodeHints::default(),
+        )
+        .unwrap();
+    assert!(webp_artifact.size_bytes > 0);
 }

@@ -62,7 +62,7 @@ Run `smart-compress-benchmark --help` for the full list. Inputs are files or fol
 - `--full-reports` embeds every image report instead of one summary row per image.
 - `--generate-corpus DIR`, `--corpus-sizes` and `--corpus-seed` write the synthetic corpus and exit.
 
-The benchmark output includes the paths of the inputs, so read it before sharing it. The output's `summary` holds median and p95 wall time per mode, median stage times per size class, and two decision checks across every run of every mode: `winner_mismatches` and `quality_floor_crossings`. Both must be empty for a backend to be considered equivalent. The GPU computes only the built-in score, so backend comparisons are run with `--metric builtin`.
+The benchmark output includes the paths of the inputs, so read it before sharing it. The output's `summary` holds median and p95 wall time per mode, median stage times per size class, and two decision checks across every run of every mode: `winner_mismatches` and `quality_floor_crossings`. Both must be empty for a backend to be considered equivalent. The GPU computes both SSIMULACRA2 (`auto`) and the built-in metric (`builtin`); use `--metric builtin` when comparing only the built-in score against older baselines.
 
 ## GPU baseline
 
@@ -242,9 +242,44 @@ The four smaller, low-detail photos, same settings, run in one batch with the si
 | picsum-72, 1.7 MP, greyscale | 223,291 | JPEG XL q65 | 111,655 | 80.1 | 50.0% |
 | All ten | 8,036,175 | | 6,182,011 | | 23.1% |
 
-## Experimental modes: predicted search and in-process scoring
+## Adaptive search and GPU SSIMULACRA2
 
-`--search predicted` and `--metric ssimulacra2-inprocess` are off by default. Balanced preset, `--workers 6`, pinned to six cores, cache off. Batch and single-photo times are medians of three after a discarded cold run, except the last column and the 30-photo row, which are single runs. "Staged" is the default search with the external `ssimulacra2` tool.
+Measured in December 2026 on one Windows 11 x64 machine (16 logical cores, 32 GB RAM, AMD Radeon RX 7800 XT) with `libjxl` 0.11.2, `libavif` 1.4.2, and `libwebp` 1.6.0, balanced preset (SSIMULACRA2 floor 80), default `--search adaptive` and `--metric auto` (GPU SSIMULACRA2 with in-process CPU fallback for 10-bit AVIF polish), cold cache.
+
+All ten sample photos in `samples/photos/` with `--target smallest`:
+
+| Photo | Original | Winner | Size | Score | Smaller by |
+|---|---:|---|---:|---:|---:|
+| picsum-1015, 12 MP | 1,690,868 | JPEG XL q82/e5 | 1,377,253 | 80.7 | 18.5% |
+| picsum-1025, 12 MP | 1,904,469 | JPEG XL q81/e3 | 1,484,710 | 80.2 | 22.0% |
+| picsum-1043, 16.7 MP | 2,676,881 | JPEG XL q68/e3 | 1,993,548 | 80.4 | 25.5% |
+| picsum-1069, 3.8 MP | 241,164 | JPEG q77 | 194,184 | 80.4 | 19.5% |
+| picsum-237, 6 MP | 446,804 | AVIF q62/e6 | 248,056 | 81.2 | 44.5% |
+| picsum-31, 1.7 MP, greyscale | 78,994 | AVIF q60/e6 | 44,338 | 80.6 | 43.9% |
+| picsum-433, 7.7 MP | 633,331 | AVIF q65/e6 | 421,086 | 80.3 | 33.5% |
+| picsum-44, 1.7 MP, fog | 98,932 | AVIF q62/e6 | 63,850 | 80.6 | 35.5% |
+| picsum-63, 1.7 MP, studio | 41,441 | AVIF q54/e6 | 14,594 | 80.6 | 64.8% |
+| picsum-72, 1.7 MP, greyscale | 223,291 | JPEG XL q65/e5 | 111,655 | 80.1 | 50.0% |
+| All ten | 8,036,175 | | 5,953,274 | | 25.9% |
+
+Every winner is identical between `--workers 6` and the default 16 workers, saving 228,737 bytes more than the earlier staged baseline (5,953,274 B vs 6,182,011 B) with 0 failures.
+
+End-to-end wall times on the same machine:
+
+| Workload | Earlier baseline (staged, external `ssimulacra2`) | Adaptive + GPU SSIMULACRA2 (`--workers 6`) | Adaptive + GPU SSIMULACRA2 (default 16 workers) |
+|---|---:|---:|---:|
+| `picsum-433` (7.7 MP, `web`) | 18.7 s (7 cores) | 5.85 s | 4.90 s |
+| `picsum-1015` (12 MP, `web`) | 29.3 s (6 cores) | - | 7.26 s |
+| `picsum-1015` (12 MP, `smallest`) | 37.8 s (6 cores) | 12.86 s | 9.01 s |
+| All ten photos (`smallest`) | 131.8 s (6 cores) | 54.83 s | 45.08 s |
+
+GPU SSIMULACRA2 scoring on a 12 MP candidate (`picsum-1015`) takes about 33 to 41 ms end to end (matching `fast-ssim2` 0.9.0 within 0.0013 points on `picsum-1015` and 0.039 points on `picsum-63`), compared with 643 ms in-process on CPU and about 3,033 ms via the external `ssimulacra2` process.
+
+A synthetic 201.3 MP JPEG (`16384x12288`, tiled from `picsum-1015`) runs without extra `--max-pixels` flags at `--target smallest --speed fast` in 17.1 s (13.10 MB to 7.74 MB, 40.9% smaller, SSIMULACRA2 80.5), skipping WebP cleanly because 16,384 px exceeds WebP's 16,383 px dimension limit.
+
+## Earlier experimental modes: predicted search and in-process scoring
+
+Before `--search adaptive` and GPU SSIMULACRA2 became the defaults, `--search predicted` and `--metric ssimulacra2-inprocess` were measured against the older staged search and external `ssimulacra2` tool. Balanced preset, `--workers 6`, pinned to six cores, cache off. Batch and single-photo times are medians of three after a discarded cold run, except the last column and the 30-photo row, which are single runs. "Staged" is the older staged search with the external `ssimulacra2` tool.
 
 | Run | Staged | Predicted | Predicted, in-process scoring |
 |---|---:|---:|---:|

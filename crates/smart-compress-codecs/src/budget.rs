@@ -34,12 +34,23 @@ pub enum WaitEnded {
     TimedOut,
 }
 
+/// Maximum number of smaller requests allowed to backfill past the waiting
+/// head ticket before holding strictly for the head ticket.
+const MAX_HEAD_SKIPS: u32 = 4;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueueEntry {
+    ticket: u64,
+    need: u64,
+    skips: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct BudgetState {
     limit: u64,
     used: u64,
     /// Tickets of the requests that are waiting, oldest first.
-    pub(crate) queue: VecDeque<u64>,
+    pub(crate) queue: VecDeque<QueueEntry>,
     next_ticket: u64,
 }
 
@@ -127,9 +138,14 @@ impl Budget {
         stop: impl Fn() -> bool,
     ) -> Result<Permit<'_>, WaitEnded> {
         let mut state = self.lock();
+        let need = units.clamp(1, state.limit);
         let ticket = state.next_ticket;
         state.next_ticket += 1;
-        state.queue.push_back(ticket);
+        state.queue.push_back(QueueEntry {
+            ticket,
+            need,
+            skips: 0,
+        });
         loop {
             let ended = if stop() {
                 Some(WaitEnded::Cancelled)
@@ -139,21 +155,37 @@ impl Budget {
                 None
             };
             let need = units.clamp(1, state.limit);
+            let available = state.limit.saturating_sub(state.used);
             if ended.is_none()
-                && state.queue.front() == Some(&ticket)
-                && state.limit.saturating_sub(state.used) >= need
+                && available >= need
+                && let Some(pos) = state.queue.iter().position(|entry| entry.ticket == ticket)
             {
-                state.queue.pop_front();
-                state.used += need;
-                // Room may be left for the request behind this one.
-                self.changed.notify_all();
-                return Ok(Permit {
-                    budget: self,
-                    units: need,
-                });
+                let can_grant = if pos == 0 {
+                    true
+                } else {
+                    state.queue[0].skips < MAX_HEAD_SKIPS
+                        && state
+                            .queue
+                            .iter()
+                            .take(pos)
+                            .all(|entry| entry.need > available)
+                };
+                if can_grant {
+                    if pos > 0 {
+                        state.queue[0].skips += 1;
+                    }
+                    state.queue.remove(pos);
+                    state.used += need;
+                    // Room may be left for another request behind this one.
+                    self.changed.notify_all();
+                    return Ok(Permit {
+                        budget: self,
+                        units: need,
+                    });
+                }
             }
             if let Some(ended) = ended {
-                state.queue.retain(|queued| *queued != ticket);
+                state.queue.retain(|queued| queued.ticket != ticket);
                 self.changed.notify_all();
                 return Err(ended);
             }

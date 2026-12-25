@@ -556,25 +556,184 @@ pub(super) struct QualityBracket {
     pub(super) seen: HashSet<u8>,
 }
 
-impl QualityBracket {
-    /// Quality at which the score should reach `floor`, assuming it rises
-    /// linearly: between the two ends when both were scored, otherwise along
-    /// the slope of the two failures below. With nothing to go on, the middle.
-    pub(super) fn crossing(&self, floor: f32) -> f32 {
-        let (low, high) = (f32::from(self.low.quality), f32::from(self.high.quality));
-        let slope_from = |from: BracketEnd, to: BracketEnd| {
-            let rise = to.score? - from.score?;
-            let run = f32::from(to.quality) - f32::from(from.quality);
-            (rise > 0.0 && run > 0.0).then_some(rise / run)
-        };
-        let slope = slope_from(self.low, self.high)
-            .or_else(|| self.below.and_then(|below| slope_from(below, self.low)));
-        match (self.low.score, slope) {
-            (Some(below_floor), Some(slope)) => {
-                (low + (floor - below_floor) / slope).clamp(low, high)
+/// Log-gap transform mapping SSIMULACRA2 scores onto a nearly linear quality
+/// axis as scores approach 100.
+pub(super) fn log_gap(score: f32) -> f32 {
+    (100.0 - score).max(0.05).ln()
+}
+
+/// Estimates the quality where the score reaches `floor` inside `[low, high]`.
+///
+/// - When 3+ scored `(quality, score)` points form a strictly increasing curve
+///   bracketing `floor`, uses Fritsch–Carlson monotone cubic Hermite (PCHIP)
+///   interpolation evaluating `quality(floor)` directly with tangent clamping
+///   (`alpha^2 + beta^2 <= 9.0`) to prevent overshoot.
+/// - When 2 bracketing scored points are available, interpolates linearly in
+///   log-gap space `ln(100 - score)`.
+/// - When `high` is unscored (oversize/dominated), steps upward from `low`
+///   using a prior log-gap slope or the bracket midpoint, never below `low`.
+pub(super) fn pchip_or_log_gap_crossing(
+    points: &[(u8, f32)],
+    low: BracketEnd,
+    high: BracketEnd,
+    floor: f32,
+) -> f32 {
+    let (low_q, high_q) = (f32::from(low.quality), f32::from(high.quality));
+    if high_q <= low_q {
+        return low_q;
+    }
+
+    // Try Fritsch–Carlson PCHIP on 3+ strictly-increasing (score, quality) points.
+    if points.len() >= 3 {
+        let mut sorted: Vec<(u8, f32)> = points.to_vec();
+        sorted.sort_by_key(|&(q, _)| q);
+        sorted.dedup_by_key(|entry| entry.0);
+        if sorted.len() >= 3 {
+            let strictly_increasing = sorted
+                .windows(2)
+                .all(|pair| pair[0].1 < pair[1].1 && pair[0].0 < pair[1].0);
+            if strictly_increasing
+                && let (Some(first), Some(last)) = (sorted.first(), sorted.last())
+                && first.1 <= floor
+                && floor <= last.1
+            {
+                let xs: Vec<f32> = sorted.iter().map(|&(_, s)| s).collect();
+                let ys: Vec<f32> = sorted.iter().map(|&(q, _)| f32::from(q)).collect();
+                return fritsch_carlson_eval(&xs, &ys, floor).clamp(low_q, high_q);
             }
-            _ => (low + high) / 2.0,
         }
+    }
+
+    // 2-point log-gap interpolation between scored `low` and `high`.
+    if let (Some(s_lo), Some(s_hi)) = (low.score, high.score)
+        && s_hi > s_lo
+    {
+        let (y_lo, y_hi, y_fl) = (log_gap(s_lo), log_gap(s_hi), log_gap(floor));
+        let denom = y_hi - y_lo;
+        if denom.abs() > 1e-6 {
+            let t = (y_fl - y_lo) / denom;
+            return (low_q + t * (high_q - low_q)).clamp(low_q, high_q);
+        }
+    }
+
+    // Fallback when `high` was rejected oversize unscored (or flat): use a
+    // second scored failure below `low` if present, otherwise midpoint.
+    if let Some(s_lo) = low.score {
+        let below = points
+            .iter()
+            .filter(|&&(q, s)| q < low.quality && s < s_lo)
+            .max_by_key(|&&(q, _)| q)
+            .copied();
+        if let Some((q_prev, s_prev)) = below {
+            let (y_prev, y_lo, y_fl) = (log_gap(s_prev), log_gap(s_lo), log_gap(floor));
+            let dy = y_lo - y_prev;
+            let dq = low_q - f32::from(q_prev);
+            if dy < -1e-6 && dq > 0.0 {
+                let est = low_q + (y_fl - y_lo) * (dq / dy);
+                return est.clamp(low_q, high_q);
+            }
+        }
+    }
+
+    (low_q + high_q) / 2.0
+}
+
+/// Evaluates a Fritsch–Carlson monotone cubic Hermite spline at `x`.
+/// Caller guarantees `xs` and `ys` have equal length >= 3, are strictly
+/// increasing, and `xs[0] <= x <= xs[n - 1]`.
+fn fritsch_carlson_eval(xs: &[f32], ys: &[f32], x: f32) -> f32 {
+    let n = xs.len();
+    let intervals = n - 1;
+    let mut h = Vec::with_capacity(intervals);
+    let mut d = Vec::with_capacity(intervals);
+    for i in 0..intervals {
+        let hi = xs[i + 1] - xs[i];
+        h.push(hi);
+        d.push((ys[i + 1] - ys[i]) / hi);
+    }
+
+    let mut m = vec![0.0_f32; n];
+    // Endpoint tangents (one-sided 3-point shape-preserving estimate).
+    m[0] = ((2.0 * h[0] + h[1]) * d[0] - h[0] * d[1]) / (h[0] + h[1]);
+    if m[0] <= 0.0 {
+        m[0] = 0.0;
+    } else if m[0] > 3.0 * d[0] {
+        m[0] = 3.0 * d[0];
+    }
+    let last = intervals - 1;
+    m[n - 1] =
+        ((2.0 * h[last] + h[last - 1]) * d[last] - h[last] * d[last - 1]) / (h[last] + h[last - 1]);
+    if m[n - 1] <= 0.0 {
+        m[n - 1] = 0.0;
+    } else if m[n - 1] > 3.0 * d[last] {
+        m[n - 1] = 3.0 * d[last];
+    }
+
+    // Interior tangents (weighted harmonic mean).
+    for i in 1..intervals {
+        if d[i - 1] > 0.0 && d[i] > 0.0 {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+        }
+    }
+
+    // Fritsch–Carlson circle clamping: alpha^2 + beta^2 <= 9.0 guarantees
+    // strict monotonicity on every interval with zero overshoot.
+    for i in 0..intervals {
+        if d[i] == 0.0 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+            continue;
+        }
+        let alpha = m[i] / d[i];
+        let beta = m[i + 1] / d[i];
+        let r2 = alpha * alpha + beta * beta;
+        if r2 > 9.0 {
+            let tau = 3.0 / r2.sqrt();
+            m[i] = tau * alpha * d[i];
+            m[i + 1] = tau * beta * d[i];
+        }
+    }
+
+    // Locate interval k with xs[k] <= x <= xs[k + 1].
+    let mut k = 0;
+    for i in 0..intervals {
+        if x <= xs[i + 1] {
+            k = i;
+            break;
+        }
+        k = i;
+    }
+    let hk = h[k];
+    let t = ((x - xs[k]) / hk).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * ys[k] + h10 * hk * m[k] + h01 * ys[k + 1] + h11 * hk * m[k + 1]
+}
+
+impl QualityBracket {
+    /// Quality at which the score should reach `floor`, interpolating in
+    /// log-gap space `ln(100 - score)` when both ends (or two failures below)
+    /// are scored, and falling back to the midpoint when degenerate or unscored.
+    pub(super) fn crossing(&self, floor: f32) -> f32 {
+        let mut points = Vec::with_capacity(3);
+        if let Some(below) = self.below
+            && let Some(score) = below.score
+        {
+            points.push((below.quality, score));
+        }
+        if let Some(score) = self.low.score {
+            points.push((self.low.quality, score));
+        }
+        if let Some(score) = self.high.score {
+            points.push((self.high.quality, score));
+        }
+        pchip_or_log_gap_crossing(&points, self.low, self.high, floor)
     }
 
     /// File size expected at `quality`, interpolating the logarithm of the

@@ -42,58 +42,89 @@ impl ToolInventory {
     }
 
     fn detect_uncached() -> Self {
-        Self {
-            cwebp: detect_tool(
-                "cwebp",
-                &["-version"],
-                "Install libwebp tools or place cwebp.exe under tools/libwebp/.../bin.",
-            ),
-            webpmux: detect_tool(
-                "webpmux",
-                &["-version"],
-                "Install libwebp tools or place webpmux.exe next to cwebp.exe; WebP metadata needs it.",
-            ),
-            avifenc: detect_tool(
-                "avifenc",
-                &["--version"],
-                "Install libavif tools or place avifenc.exe and avifdec.exe under tools/libavif.",
-            ),
-            avifdec: detect_tool(
-                "avifdec",
-                &["--version"],
-                "Install libavif tools or place avifenc.exe and avifdec.exe under tools/libavif.",
-            ),
-            cjxl: detect_tool(
-                "cjxl",
-                &["--version"],
-                "Install JPEG XL tools or place cjxl.exe and djxl.exe under tools/libjxl/bin.",
-            ),
-            djxl: detect_tool(
-                "djxl",
-                &["--version"],
-                "Install JPEG XL tools or place cjxl.exe and djxl.exe under tools/libjxl/bin.",
-            ),
-            oxipng: detect_tool(
-                "oxipng",
-                &["--version"],
-                "Install oxipng, for example with winget, cargo install, or a project-local binary.",
-            ),
-            pngquant: detect_tool(
-                "pngquant",
-                &["--version"],
-                "Install pngquant or place pngquant.exe under tools/pngquant/pngquant.",
-            ),
-            cjpegli: detect_tool(
-                "cjpegli",
-                &["--version"],
-                "Install JPEG XL/jpegli tools or place cjpegli.exe under tools/libjxl/bin.",
-            ),
-            ssimulacra2: detect_tool(
+        std::thread::scope(|scope| {
+            let cwebp = scope.spawn(|| {
+                detect_tool(
+                    "cwebp",
+                    &["-version"],
+                    "Install libwebp tools or place cwebp.exe under tools/libwebp/.../bin.",
+                )
+            });
+            let webpmux = scope.spawn(|| {
+                detect_tool(
+                    "webpmux",
+                    &["-version"],
+                    "Install libwebp tools or place webpmux.exe next to cwebp.exe; WebP metadata needs it.",
+                )
+            });
+            let avifenc = scope.spawn(|| {
+                detect_tool(
+                    "avifenc",
+                    &["--version"],
+                    "Install libavif tools or place avifenc.exe and avifdec.exe under tools/libavif.",
+                )
+            });
+            let avifdec = scope.spawn(|| {
+                detect_tool(
+                    "avifdec",
+                    &["--version"],
+                    "Install libavif tools or place avifenc.exe and avifdec.exe under tools/libavif.",
+                )
+            });
+            let cjxl = scope.spawn(|| {
+                detect_tool(
+                    "cjxl",
+                    &["--version"],
+                    "Install JPEG XL tools or place cjxl.exe and djxl.exe under tools/libjxl/bin.",
+                )
+            });
+            let djxl = scope.spawn(|| {
+                detect_tool(
+                    "djxl",
+                    &["--version"],
+                    "Install JPEG XL tools or place cjxl.exe and djxl.exe under tools/libjxl/bin.",
+                )
+            });
+            let oxipng = scope.spawn(|| {
+                detect_tool(
+                    "oxipng",
+                    &["--version"],
+                    "Install oxipng, for example with winget, cargo install, or a project-local binary.",
+                )
+            });
+            let pngquant = scope.spawn(|| {
+                detect_tool(
+                    "pngquant",
+                    &["--version"],
+                    "Install pngquant or place pngquant.exe under tools/pngquant/pngquant.",
+                )
+            });
+            let cjpegli = scope.spawn(|| {
+                detect_tool(
+                    "cjpegli",
+                    // cjpegli rejects `--version` and `-V` and prints no version in `-h`.
+                    &[],
+                    "Install JPEG XL/jpegli tools or place cjpegli.exe under tools/libjxl/bin.",
+                )
+            });
+            let ssimulacra2 = detect_tool(
                 "ssimulacra2",
                 &["--help"],
                 "Install JPEG XL tools or place ssimulacra2.exe under tools/libjxl/bin.",
-            ),
-        }
+            );
+            Self {
+                cwebp: cwebp.join().expect("cwebp detection thread panicked"),
+                webpmux: webpmux.join().expect("webpmux detection thread panicked"),
+                avifenc: avifenc.join().expect("avifenc detection thread panicked"),
+                avifdec: avifdec.join().expect("avifdec detection thread panicked"),
+                cjxl: cjxl.join().expect("cjxl detection thread panicked"),
+                djxl: djxl.join().expect("djxl detection thread panicked"),
+                oxipng: oxipng.join().expect("oxipng detection thread panicked"),
+                pngquant: pngquant.join().expect("pngquant detection thread panicked"),
+                cjpegli: cjpegli.join().expect("cjpegli detection thread panicked"),
+                ssimulacra2,
+            }
+        })
     }
 
     /// Tools a format needs that were not found: its encoder, and the decoder
@@ -198,22 +229,26 @@ pub fn tool_names_for(codecs: &[Codec]) -> Vec<&'static str> {
 
 fn detect_tool(name: &str, version_args: &[&str], install_hint: &str) -> ToolInfo {
     let path = find_in_path(name);
-    let version = path.as_ref().and_then(|tool_path| {
-        let args = version_args.iter().map(OsString::from).collect::<Vec<_>>();
-        run_process(tool_path, &args, Duration::from_secs(5))
-            .map(|output| {
-                let text = if output.stdout.is_empty() {
-                    String::from_utf8_lossy(&output.stderr).to_string()
-                } else {
-                    String::from_utf8_lossy(&output.stdout).to_string()
-                };
-                text.lines()
-                    .next()
-                    .unwrap_or("version unavailable")
-                    .to_string()
-            })
-            .ok()
-    });
+    let version = if version_args.is_empty() {
+        None
+    } else {
+        path.as_ref().and_then(|tool_path| {
+            let args = version_args.iter().map(OsString::from).collect::<Vec<_>>();
+            run_process(tool_path, &args, Duration::from_secs(5))
+                .map(|output| {
+                    let text = if output.stdout.is_empty() {
+                        String::from_utf8_lossy(&output.stderr).to_string()
+                    } else {
+                        String::from_utf8_lossy(&output.stdout).to_string()
+                    };
+                    text.lines()
+                        .next()
+                        .unwrap_or("version unavailable")
+                        .to_string()
+                })
+                .ok()
+        })
+    };
 
     let enabled = path.is_some();
     ToolInfo {

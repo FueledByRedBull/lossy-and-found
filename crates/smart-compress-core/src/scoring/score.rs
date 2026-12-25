@@ -46,11 +46,14 @@ impl GpuWgpuBackend {
         let candidate_rgba = candidate.to_rgba8();
         let (metric_width, metric_height) =
             bounded_metric_dimensions(candidate_rgba.width(), candidate_rgba.height());
+        let output_bytes = metric_width as u64 * metric_height as u64 * 4;
         let transform_start = Instant::now();
-        let (candidate_level, transform_timer) = if self
-            .max_dispatch_bytes
-            .is_some_and(|limit| candidate_rgba.as_raw().len() as u64 > limit)
-        {
+        let (candidate_level, transform_timer) = if self.max_dispatch_bytes.is_some_and(|limit| {
+            (candidate_rgba.as_raw().len() as u64)
+                .saturating_add(output_bytes)
+                .saturating_add(32)
+                > limit
+        }) {
             let bounded = box_downsample(&candidate_rgba, metric_width, metric_height);
             (
                 self.upload_resident_level(&bounded, "smart-compress-tiled-candidate-metric")?,

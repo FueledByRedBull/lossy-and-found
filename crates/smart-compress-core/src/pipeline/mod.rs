@@ -31,6 +31,7 @@ use crate::{
 
 use self::batch::stable_config_text;
 
+mod adaptive;
 mod batch;
 mod evaluate;
 mod guards;
@@ -123,6 +124,16 @@ pub struct BatchSummary {
     pub report: ReportOutput,
 }
 
+/// Per-image encoder fast-path hints shared from `prepare_workspace` to
+/// `evaluate_candidate` without altering `SearchContext`.
+#[derive(Debug, Clone, Default)]
+struct ImageEncodeMeta {
+    pnm_source: Option<PathBuf>,
+    raw_jpeg_source: Option<PathBuf>,
+    is_photo: bool,
+    strip_exif_in_tool: bool,
+}
+
 pub struct Optimizer {
     config: CliConfig,
     backend: Arc<EncoderBackend>,
@@ -171,6 +182,8 @@ pub struct Optimizer {
     /// Woken when temporary files are freed or a candidate finishes, for
     /// candidates waiting for room under the soft temporary-disk limit.
     temp_gate: Arc<Budget>,
+    /// Per-image encoder hints keyed by `candidate_dir`.
+    image_encode_meta: Arc<Mutex<HashMap<PathBuf, ImageEncodeMeta>>>,
 }
 
 impl Optimizer {
@@ -190,13 +203,19 @@ impl Optimizer {
         let run_id = blake3::hash(format!("{run_started_unix_ms}:{config_fingerprint}").as_bytes())
             .to_hex()
             .to_string();
-        let tools = ToolInventory::detect();
-        let use_ssimulacra2 = match config.metrics.primary {
-            PrimaryMetric::Auto => tools.ssimulacra2.enabled,
-            PrimaryMetric::Ssimulacra2 | PrimaryMetric::Ssimulacra2Inprocess => true,
-            PrimaryMetric::Builtin => false,
-        };
-        let ssimulacra2_in_process = config.metrics.primary == PrimaryMetric::Ssimulacra2Inprocess;
+        let (tools, (mut gpu, gpu_adapter)) = std::thread::scope(|scope| {
+            let tools_handle = scope.spawn(ToolInventory::detect);
+            let gpu_result = detect_gpu_with_adapter(&config.gpu);
+            let tools = tools_handle
+                .join()
+                .unwrap_or_else(|_| ToolInventory::detect());
+            (tools, gpu_result)
+        });
+        let use_ssimulacra2 = !matches!(config.metrics.primary, PrimaryMetric::Builtin);
+        let ssimulacra2_in_process = matches!(
+            config.metrics.primary,
+            PrimaryMetric::Auto | PrimaryMetric::Ssimulacra2Inprocess
+        );
         let min_quality = quality_floor(&config, use_ssimulacra2);
         let out_codec = config
             .out
@@ -208,7 +227,6 @@ impl Optimizer {
             let _ = cache.prune(config.cache.max_bytes, config.cache.max_age_days);
             Arc::new(cache)
         });
-        let (mut gpu, gpu_adapter) = detect_gpu_with_adapter(&config.gpu);
         let use_gpu_metrics = config.gpu.enabled && matches!(gpu.status, GpuStatus::Enabled);
         let compute = if let Some(adapter) = gpu_adapter.filter(|_| use_gpu_metrics) {
             match GpuWgpuBackend::from_adapter(adapter, config.gpu.max_vram_bytes) {
@@ -225,10 +243,15 @@ impl Optimizer {
         } else {
             ActiveComputeBackend::Cpu(CpuRayonBackend)
         };
+        let default_metric_threads = if ssimulacra2_in_process {
+            config.workers.clamp(1, 4)
+        } else {
+            DEFAULT_METRIC_THREADS
+        };
         let metric_threads = config
             .parallelism
             .metric_threads
-            .unwrap_or(DEFAULT_METRIC_THREADS)
+            .unwrap_or(default_metric_threads)
             .clamp(1, config.workers.max(1));
         let metric_pool = ThreadPoolBuilder::new()
             .num_threads(metric_threads)
@@ -266,7 +289,12 @@ impl Optimizer {
             candidate_memory: Budget::new(shares.candidates),
             metric_memory: Budget::new(shares.external_metric),
             temp_gate: Arc::new(Budget::new(1)),
+            image_encode_meta: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(super) fn uses_gpu_ssim2(&self) -> bool {
+        self.ssimulacra2_in_process && self.compute.as_ref().as_gpu().is_some()
     }
 
     pub fn run(&self) -> Result<BatchSummary> {

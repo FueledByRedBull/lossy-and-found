@@ -1,9 +1,33 @@
 //! What an image costs in memory, and how much memory a run plans on using.
 
+/// Number of pixels in the 3x3 mosaic used when scoring images larger than
+/// 16 MP (`3072 * 3072 = 9,437,184`).
+pub const MOSAIC_METRIC_PIXELS: u64 = 3072 * 3072;
+
+/// Images up to this pixel count are scored at full resolution; larger images
+/// are scored on a [`MOSAIC_METRIC_PIXELS`] mosaic.
+const FULL_SIZE_METRIC_LIMIT: u64 = 16_000_000;
+
+/// Pixel count used by the metric stages for an image of `source_pixels`.
+pub fn metric_pixels(source_pixels: u64) -> u64 {
+    if source_pixels <= FULL_SIZE_METRIC_LIMIT {
+        source_pixels
+    } else {
+        MOSAIC_METRIC_PIXELS
+    }
+}
+
+/// Full-resolution portion of an image's memory: the decoded source, normalized
+/// PNG buffers, and miscellaneous working memory that scale with source pixels.
+pub const FILE_FULL_RES_BYTES_PER_PIXEL: u64 = 16;
+
+/// Metric-resolution portion of an image's memory: RGBA copies and built-in
+/// metric / GPU staging buffers that only scale with [`metric_pixels`].
+pub const FILE_METRIC_BYTES_PER_PIXEL: u64 = 98;
+
 /// Memory an image holds from the moment it is decoded until its report is
-/// finished, per source pixel: the decoded source, the RGBA copies the built-in
-/// metric works from, the buffers of the probe and of the normalized PNG, and
-/// the staging for the GPU.
+/// finished, per source pixel at or below 16 MP (where full-res and metric-res
+/// pixel counts are equal: `16 + 98 = 114` B/px).
 ///
 /// Fitted to peak working sets summed over the process tree, measured with
 /// `tools/measure-process-tree.rs` on the photos in `samples/photos` and a
@@ -19,16 +43,29 @@
 ///
 /// The line through the one-candidate peaks has a slope of 159 B/px and about
 /// 190 MB left over for the process itself, so the image alone holds 159 - 45 =
-/// 114 B/px. Images over 16 MP are scored on a reduction, and the one measured
-/// (16.7 MP) peaked at 1640 MB and 4370 MB, below the line; the line is kept
-/// because it is the conservative one.
-pub const FILE_BYTES_PER_PIXEL: u64 = 114;
+/// 114 B/px. Images over 16 MP are scored on a 3x3 mosaic, so only the
+/// full-res portion scales past 16 MP (~4.1 GB at 200 MP, matching measured
+/// 4.2 GB RSS on 199.8 MP).
+pub const FILE_BYTES_PER_PIXEL: u64 = FILE_FULL_RES_BYTES_PER_PIXEL + FILE_METRIC_BYTES_PER_PIXEL;
 
-/// Memory each candidate in flight holds per source pixel: the encoder
-/// process, the decoded candidate, and the RGBA copies made to score it. The
-/// slope of the table above; the 3.8 MP row, where few candidates peak at the
-/// same time, is the one that falls under it.
-pub const CANDIDATE_BYTES_PER_PIXEL: u64 = 45;
+/// Full-resolution portion of a candidate's memory: encoder working set and
+/// decoded candidate buffer.
+pub const CANDIDATE_FULL_RES_BYTES_PER_PIXEL: u64 = 12;
+
+/// Metric-resolution portion of a candidate's memory: RGBA copies made to
+/// score it on [`metric_pixels`].
+pub const CANDIDATE_METRIC_BYTES_PER_PIXEL: u64 = 33;
+
+/// Memory each candidate in flight holds per source pixel at or below 16 MP
+/// (`12 + 33 = 45` B/px). The slope of the table above; the 3.8 MP row, where
+/// few candidates peak at the same time, is the one that falls under it.
+/// Above 16 MP, only the full-res portion scales past [`MOSAIC_METRIC_PIXELS`].
+pub const CANDIDATE_BYTES_PER_PIXEL: u64 =
+    CANDIDATE_FULL_RES_BYTES_PER_PIXEL + CANDIDATE_METRIC_BYTES_PER_PIXEL;
+
+/// Host RAM overhead per metric pixel when scoring runs on the GPU (staging
+/// and readback copies; compute itself runs in VRAM).
+pub const GPU_METRIC_BYTES_PER_PIXEL: u64 = 8;
 
 /// Memory one `ssimulacra2` process holds while it scores a candidate, per
 /// pixel of the image it reads. It is a separate process, so it is not part of
@@ -77,7 +114,47 @@ pub fn physical_memory() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_physical)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn physical_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo(&meminfo)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let mut parts = rest.split_whitespace();
+            let value: u64 = parts.next()?.parse().ok()?;
+            let multiplier = match parts.next().unwrap_or("kB") {
+                "kB" | "KB" => 1024,
+                "mB" | "MB" => 1024 * 1024,
+                "B" => 1,
+                _ => return None,
+            };
+            return value.checked_mul(multiplier);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn physical_memory() -> Option<u64> {
+    let output = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn physical_memory() -> Option<u64> {
     None
 }
@@ -136,12 +213,21 @@ pub fn single_image_bytes(pixels: u64, metric_pixels: Option<u64>) -> u64 {
 
 /// Held by an image for as long as it is being processed.
 pub fn file_bytes(pixels: u64) -> u64 {
-    FILE_BYTES_PER_PIXEL.saturating_mul(pixels)
+    FILE_FULL_RES_BYTES_PER_PIXEL
+        .saturating_mul(pixels)
+        .saturating_add(FILE_METRIC_BYTES_PER_PIXEL.saturating_mul(metric_pixels(pixels)))
 }
 
 /// Held by each candidate of an image while it runs.
 pub fn candidate_bytes(pixels: u64) -> u64 {
-    CANDIDATE_BYTES_PER_PIXEL.saturating_mul(pixels)
+    CANDIDATE_FULL_RES_BYTES_PER_PIXEL
+        .saturating_mul(pixels)
+        .saturating_add(CANDIDATE_METRIC_BYTES_PER_PIXEL.saturating_mul(metric_pixels(pixels)))
+}
+
+/// Host memory overhead held while scoring `metric_pixels` on the GPU.
+pub fn gpu_metric_bytes(metric_pixels: u64) -> u64 {
+    GPU_METRIC_BYTES_PER_PIXEL.saturating_mul(metric_pixels)
 }
 
 /// Held by each external metric process while it runs.
@@ -198,10 +284,32 @@ mod tests {
     }
 
     #[test]
+    fn metric_pixels_caps_above_16mp_to_mosaic() {
+        assert_eq!(metric_pixels(12 * MP), 12 * MP);
+        assert_eq!(metric_pixels(16 * MP), 16 * MP);
+        assert_eq!(metric_pixels(16 * MP + 1), MOSAIC_METRIC_PIXELS);
+        assert_eq!(metric_pixels(200 * MP), MOSAIC_METRIC_PIXELS);
+        assert_eq!(MOSAIC_METRIC_PIXELS, 3072 * 3072);
+    }
+
+    #[test]
     fn a_lone_image_is_judged_against_the_whole_limit() {
         assert_eq!(single_image_bytes(MP, None), 159 * MP);
         assert_eq!(single_image_bytes(MP, Some(MP)), 309 * MP);
-        assert!(single_image_bytes(200 * MP, Some(16 * MP)) > default_memory_limit(Some(31 * GIB)));
+        assert!(
+            single_image_bytes(200 * MP, Some(metric_pixels(200 * MP)))
+                < default_memory_limit(Some(31 * GIB))
+        );
+        assert!(
+            gpu_metric_bytes(MOSAIC_METRIC_PIXELS) < external_metric_bytes(MOSAIC_METRIC_PIXELS)
+        );
+    }
+
+    #[test]
+    fn linux_proc_meminfo_parses_total_memory() {
+        let sample = "MemTotal:       32864000 kB\nMemFree:        12345678 kB\n";
+        assert_eq!(parse_proc_meminfo(sample), Some(32_864_000 * 1024));
+        assert_eq!(parse_proc_meminfo("MemFree: 1234 kB\n"), None);
     }
 
     #[test]
@@ -226,12 +334,12 @@ mod tests {
         for (ram, megapixels, expected) in [
             (16, 2, (16, 18)),
             (16, 12, (7, 3)),
-            (16, 50, (1, 1)),
+            (16, 50, (4, 2)),
             (16, 200, (1, 1)),
             (32, 2, (16, 37)),
             (32, 12, (15, 6)),
-            (32, 50, (3, 1)),
-            (32, 200, (1, 1)),
+            (32, 50, (9, 4)),
+            (32, 200, (3, 2)),
         ] {
             assert_eq!(
                 plan(ram * GIB, megapixels * MP, 16),

@@ -140,11 +140,13 @@ struct Args {
     #[arg(long, value_enum, help_heading = QUALITY)]
     speed: Option<SpeedArg>,
 
-    /// Experimental: how the quality floor is searched. staged tries a coarse
-    /// grid of qualities and refines around the crossing; predicted starts from
-    /// an estimated quality and searches the range its measured error allows,
-    /// for photographs scored with SSIMULACRA2 (other images use staged).
-    /// Default: staged.
+    /// How the quality floor is searched. adaptive (default) runs all formats
+    /// concurrently without round barriers using PCHIP/log-gap interpolation,
+    /// early monotonicity abort, and selective high-effort polish; staged tries
+    /// a coarse grid of qualities and refines around the crossing; predicted
+    /// starts from an estimated quality and searches the range its measured error
+    /// allows, for photographs scored with SSIMULACRA2 (other images use
+    /// staged). Default: adaptive.
     #[arg(long, value_enum, help_heading = QUALITY)]
     search: Option<SearchArg>,
 
@@ -217,7 +219,7 @@ struct Args {
     #[arg(long, value_name = "BYTES", help_heading = LIMITS)]
     max_memory_bytes: Option<u64>,
 
-    /// Largest image accepted, in pixels (width times height). Default: 100000000.
+    /// Largest image accepted, in pixels (width times height). Default: 250000000.
     #[arg(long, value_name = "PIXELS", help_heading = LIMITS)]
     max_pixels: Option<u64>,
 
@@ -367,11 +369,12 @@ enum TargetArg {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MetricArg {
-    /// SSIMULACRA2 when its tool is installed, otherwise the built-in score.
+    /// GPU SSIMULACRA2 when available, otherwise in-process CPU SSIMULACRA2;
+    /// needs no external tool.
     Auto,
-    /// The perceptual SSIMULACRA2 score; needs the ssimulacra2 tool.
+    /// External ssimulacra2 tool on CPU; fails if the tool is missing.
     Ssimulacra2,
-    /// The same SSIMULACRA2 score computed inside the program; needs no tool.
+    /// In-process CPU SSIMULACRA2; needs no external tool.
     Ssimulacra2Inprocess,
     /// The built-in score (faster, less accurate): the lowest of the RGB, edge
     /// and, with transparency, alpha agreement.
@@ -409,6 +412,7 @@ enum AlphaArg {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SearchArg {
+    Adaptive,
     Staged,
     Predicted,
 }
@@ -888,6 +892,7 @@ fn map_metadata(value: MetadataArg) -> MetadataPolicy {
 
 fn map_search(value: SearchArg) -> SearchMode {
     match value {
+        SearchArg::Adaptive => SearchMode::Adaptive,
         SearchArg::Staged => SearchMode::Staged,
         SearchArg::Predicted => SearchMode::Predicted,
     }
@@ -1135,7 +1140,7 @@ mod tests {
                     alpha: AlphaPolicy::Preserve,
                     speed: SpeedPreset::Balanced,
                     overwrite: false,
-                    max_pixels: 100_000_000,
+                    max_pixels: 250_000_000,
                     workers: defaults.workers,
                     max_memory_bytes: None,
                     gpu_enabled: true,
@@ -1160,7 +1165,7 @@ mod tests {
                     alpha: AlphaPolicy::Auto,
                     speed: SpeedPreset::Balanced,
                     overwrite: true,
-                    max_pixels: 100_000_000,
+                    max_pixels: 250_000_000,
                     workers: 3,
                     max_memory_bytes: Some(4_000_000_000),
                     gpu_enabled: false,
@@ -1375,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn the_search_mode_is_staged_unless_the_flag_or_the_file_says_otherwise() {
+    fn the_search_mode_is_adaptive_unless_the_flag_or_the_file_says_otherwise() {
         let search = |argv: &[&str], file: Option<&str>| {
             let args = Args::try_parse_from(
                 std::iter::once("smart-compress")
@@ -1388,12 +1393,20 @@ mod tests {
         };
         let predicted = "[defaults]\nsearch = \"predicted\"";
         let staged = "[defaults]\nsearch = \"staged\"";
-        assert_eq!(search(&[], None), SearchMode::Staged);
+        let adaptive = "[defaults]\nsearch = \"adaptive\"";
+        assert_eq!(search(&[], None), SearchMode::Adaptive);
+        assert_eq!(
+            search(&["--search", "adaptive"], None),
+            SearchMode::Adaptive
+        );
+        assert_eq!(search(&["--search", "staged"], None), SearchMode::Staged);
         assert_eq!(
             search(&["--search", "predicted"], None),
             SearchMode::Predicted
         );
         assert_eq!(search(&[], Some(predicted)), SearchMode::Predicted);
+        assert_eq!(search(&[], Some(staged)), SearchMode::Staged);
+        assert_eq!(search(&[], Some(adaptive)), SearchMode::Adaptive);
         // The command line wins over the file.
         assert_eq!(
             search(&["--search", "staged"], Some(predicted)),
@@ -1402,6 +1415,10 @@ mod tests {
         assert_eq!(
             search(&["--search", "predicted"], Some(staged)),
             SearchMode::Predicted
+        );
+        assert_eq!(
+            search(&["--search", "adaptive"], Some(staged)),
+            SearchMode::Adaptive
         );
         assert!(
             Args::try_parse_from(["smart-compress", "input.png", "--search", "binary"]).is_err()

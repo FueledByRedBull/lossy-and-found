@@ -1,16 +1,21 @@
-use std::{borrow::Cow, collections::BTreeMap, ffi::OsString, fs, path::Path, time::Instant};
+use std::{
+    borrow::Cow, collections::BTreeMap, ffi::OsString, fs, path::Path, sync::Arc, time::Instant,
+};
 
 use anyhow::{Context, Result, anyhow};
 use fast_ssim2::Ssimulacra2Reference;
 use image::GenericImageView;
-use smart_compress_codecs::{Codec, Permit, run_process, run_process_threads};
-use smart_compress_metrics::{QualityScore, alpha_edge_similarity};
+use smart_compress_codecs::{
+    Codec, MetadataPayload, Permit, run_process, run_process_threads, write_fast_png,
+};
+use smart_compress_metrics::{QualityScore, alpha_edge_similarity, alpha_similarity};
 
 use super::{DecodedCandidate, Optimizer, SCORING_VERSION, ScoreDecodedRequest, inprocess, work};
 use crate::{
     candidate::{ActualScoreBackend, CandidateReport, GpuVerificationReport},
     candidate_probe::check_candidate,
-    image_probe::{decode_image_with_limits, read_pam},
+    config::PrimaryMetric,
+    image_probe::{decode_image_with_limits, read_pam, read_y4m},
     memory,
     scoring::{CpuRayonBackend, FULL_SIZE_METRIC_PIXELS, OriginalImage},
 };
@@ -42,7 +47,58 @@ impl Optimizer {
         } = request;
         candidate.preprocess_ms = preprocess_ms;
         let score_start = Instant::now();
+        let ssim2_only = self.scores_ssimulacra2(decoded.width(), decoded.height())
+            && !self.config.gpu.verify_gpu;
         let result = (|| -> Result<QualityScore> {
+            if ssim2_only {
+                let (alpha, alpha_edge) = if has_alpha {
+                    let orig_metric = bounded_metric_image(original);
+                    let dec_metric = bounded_metric_image(decoded);
+                    let alpha_sim = self.on_metric_pool(self.metric_threads, || {
+                        alpha_similarity(&orig_metric.to_rgba8(), &dec_metric.to_rgba8())
+                    })?;
+                    let edge = self.on_metric_pool(self.metric_threads, || {
+                        alpha_edge_similarity(original.full_rgba(), &decoded.to_rgba8())
+                    })?;
+                    (Some(alpha_sim), Some(edge))
+                } else {
+                    (None, None)
+                };
+                let ssim2_score = if self.ssimulacra2_in_process {
+                    self.score_ssimulacra2_auto(original, decoded, candidate)?
+                } else if let Some(original_path) = external_metric_original {
+                    let external_metric_start = Instant::now();
+                    let candidate_png =
+                        candidate_dir.join(format!("metric-candidate-{candidate_index}.png"));
+                    let _scratch = RemoveOnDrop(&candidate_png);
+                    write_metric_png(decoded, &candidate_png)?;
+                    let score = self.score_ssimulacra2(
+                        original_path,
+                        &candidate_png,
+                        u64::from(decoded.width()) * u64::from(decoded.height()),
+                    )?;
+                    candidate.external_metric_ms =
+                        Some(external_metric_start.elapsed().as_millis() as u64);
+                    candidate.score_backend = Some(ActualScoreBackend::Cpu);
+                    score
+                } else {
+                    return Err(anyhow!(
+                        "external SSIMULACRA2 metric original was not prepared"
+                    ));
+                };
+                let overall = ssim2_score
+                    .min(alpha.unwrap_or(100.0))
+                    .min(alpha_edge.unwrap_or(100.0));
+                return Ok(QualityScore {
+                    rgb: ssim2_score,
+                    ssimulacra2: Some(ssim2_score),
+                    alpha,
+                    composite_min: None,
+                    alpha_edge,
+                    edge: ssim2_score,
+                    overall,
+                });
+            }
             let mut quality = if let Some(reason) = gpu_preprocess_fallback_reason {
                 candidate.score_backend = Some(ActualScoreBackend::CpuFallback {
                     reason: reason.to_string(),
@@ -250,10 +306,14 @@ impl Optimizer {
     }
 
     pub(super) fn scoring_signature(&self) -> String {
-        let ssimulacra2 = if self.ssimulacra2_in_process {
-            inprocess::SIGNATURE.to_string()
-        } else {
-            self.use_ssimulacra2.to_string()
+        let ssimulacra2 = match self.config.metrics.primary {
+            PrimaryMetric::Ssimulacra2Inprocess => inprocess::SIGNATURE.to_string(),
+            PrimaryMetric::Auto if self.uses_gpu_ssim2() => {
+                format!("gpu-{}", inprocess::SIGNATURE)
+            }
+            PrimaryMetric::Auto => inprocess::SIGNATURE.to_string(),
+            PrimaryMetric::Ssimulacra2 => "true".to_string(),
+            PrimaryMetric::Builtin => "false".to_string(),
         };
         format!(
             "{SCORING_VERSION};backend={};ssimulacra2={};gpu-preprocess={}",
@@ -269,14 +329,17 @@ impl Optimizer {
         path: &Path,
         original: &image::DynamicImage,
         has_alpha: bool,
+        is_lossless: bool,
         threads: usize,
     ) -> Result<DecodedCandidate> {
         // The header decides first: a candidate that cannot be the image that
         // was encoded never reaches an external decoder.
         check_candidate(codec, path, original, has_alpha)?;
+        let limits = self.pipeline_decode_limits();
+        let pixels = u64::from(original.width()) * u64::from(original.height());
+        let timeout = self.config.candidate_timeout_for_pixels(pixels);
         match codec {
             Codec::Avif => {
-                let decoded = path.with_extension("decoded.png");
                 let tool = self
                     .backend
                     .tools()
@@ -284,29 +347,54 @@ impl Optimizer {
                     .path
                     .as_ref()
                     .ok_or_else(|| anyhow!("avifdec is not available"))?;
-                let process = run_process_threads(
-                    tool,
-                    &[
-                        // The PNG is a lossless temporary read straight back;
-                        // storing it uncompressed gives the same pixels and
-                        // skips the compression and inflation that made up
-                        // most of the decode time.
-                        OsString::from("--png-compress"),
-                        OsString::from("0"),
-                        path.as_os_str().to_os_string(),
-                        decoded.as_os_str().to_os_string(),
-                    ],
-                    self.config.candidate_timeout(),
-                    1,
-                )?;
+                let avif_threads = threads.max(1);
+                let size_limit = self.config.max_pixels.min(u64::from(u32::MAX)).to_string();
+                let dim_limit = self
+                    .config
+                    .max_width
+                    .max(self.config.max_height)
+                    .to_string();
+                // Lossless AVIF outputs identity RGB without signalling in the
+                // Y4M header, so only lossy opaque candidates use Y4M.
+                let use_y4m = !has_alpha && !is_lossless;
+                let decoded = if use_y4m {
+                    path.with_extension("decoded.y4m")
+                } else {
+                    path.with_extension("decoded.png")
+                };
+                let mut args = vec![
+                    OsString::from("-j"),
+                    OsString::from(avif_threads.to_string()),
+                    OsString::from("--size-limit"),
+                    OsString::from(size_limit),
+                    OsString::from("--dimension-limit"),
+                    OsString::from(dim_limit),
+                ];
+                if !use_y4m {
+                    // The PNG is a lossless temporary read straight back;
+                    // storing it uncompressed skips compression/inflation.
+                    args.push(OsString::from("--png-compress"));
+                    args.push(OsString::from("0"));
+                }
+                args.push(path.as_os_str().to_os_string());
+                args.push(decoded.as_os_str().to_os_string());
+                let process = run_process_threads(tool, &args, timeout, avif_threads)?;
                 let io_start = Instant::now();
                 let _unit = work(1)?;
-                let image = decode_image_with_limits(&decoded, self.pipeline_decode_limits());
+                let image = if use_y4m {
+                    read_y4m(&decoded, limits)
+                } else {
+                    decode_image_with_limits(&decoded, limits)
+                };
                 // Uncompressed, the file is as large as the pixels. Once they are
                 // in memory it must not count against temporary storage for the
                 // rest of the search.
                 let _ = fs::remove_file(&decoded);
-                let image = image.context("opening AVIF decode PNG")?;
+                let image = image.context(if use_y4m {
+                    "opening AVIF decode Y4M"
+                } else {
+                    "opening AVIF decode PNG"
+                })?;
                 Ok(DecodedCandidate {
                     image,
                     process_ms: Some(process.elapsed_ms),
@@ -330,13 +418,12 @@ impl Optimizer {
                         path.as_os_str().to_os_string(),
                         decoded.as_os_str().to_os_string(),
                     ],
-                    self.config.candidate_timeout(),
+                    timeout,
                     threads,
                 )?;
                 let io_start = Instant::now();
                 let _unit = work(1)?;
-                let image = read_pam(&decoded, self.pipeline_decode_limits())
-                    .context("opening JXL decode output")?;
+                let image = read_pam(&decoded, limits).context("opening JXL decode output")?;
                 // The pixels are in memory; do not let the file count
                 // against temporary storage for the rest of the search.
                 let _ = fs::remove_file(&decoded);
@@ -349,7 +436,7 @@ impl Optimizer {
             _ => {
                 let io_start = Instant::now();
                 let _unit = work(1)?;
-                let image = decode_image_with_limits(path, self.pipeline_decode_limits())
+                let image = decode_image_with_limits(path, limits)
                     .with_context(|| format!("opening candidate {}", path.display()))?;
                 Ok(DecodedCandidate {
                     image,
@@ -378,12 +465,109 @@ impl Optimizer {
             .path
             .as_ref()
             .ok_or_else(|| anyhow!("ssimulacra2 not found"))?;
-        let timeout = self.config.candidate_timeout();
+        let timeout = self.config.candidate_timeout_for_pixels(pixels);
         let _reserved = self.metric_memory.acquire(
-            memory::external_metric_bytes(pixels.min(FULL_SIZE_METRIC_PIXELS)),
+            memory::external_metric_bytes(memory::metric_pixels(pixels)),
             Some(Instant::now() + timeout),
         )?;
         run_score_tool(tool, original_path, candidate_path, timeout, "SSIMULACRA2")
+    }
+
+    fn score_ssimulacra2_auto(
+        &self,
+        original: &OriginalImage,
+        decoded: &image::DynamicImage,
+        candidate: &mut CandidateReport,
+    ) -> Result<f32> {
+        let is_16bit_candidate =
+            decoded.color().bytes_per_pixel() > decoded.color().channel_count();
+        if (!is_16bit_candidate || self.config.gpu.required)
+            && let (Some(gpu), Some(gpu_ref)) = (
+                self.compute.as_ref().as_gpu(),
+                original.gpu_ssim2_reference(),
+            )
+        {
+            let scored = {
+                let pixels = u64::from(decoded.width()) * u64::from(decoded.height());
+                let metric_px = memory::metric_pixels(pixels);
+                let _reserved = self.metric_memory.acquire(
+                    memory::gpu_metric_bytes(metric_px),
+                    Some(Instant::now() + self.config.candidate_timeout_for_pixels(pixels)),
+                )?;
+                let metric = bounded_metric_image(decoded);
+                let dims = metric.dimensions();
+                if let image::DynamicImage::ImageRgba8(img) = metric.as_ref() {
+                    let _unit = work(1)?;
+                    gpu.score_ssim2_with_reference_rgba(gpu_ref, img.as_raw(), dims, 0)
+                } else {
+                    let pack_start = Instant::now();
+                    let mut pack_buf = gpu_ref.take_pack_buf();
+                    let packed = self.on_metric_pool(self.metric_threads, || {
+                        crate::scoring::pack_ssim2_rgba(&metric, &mut pack_buf);
+                    });
+                    packed?;
+                    let pack_ms = pack_start.elapsed().as_millis() as u64;
+                    let _unit = work(1)?;
+                    gpu.score_ssim2_with_reference_rgba(gpu_ref, &pack_buf, dims, pack_ms)
+                }
+            };
+            match scored {
+                Ok((score, timings)) => {
+                    candidate.gpu_upload_ms = timings.upload_ms;
+                    candidate.gpu_transform_ms = timings.transform_ms;
+                    candidate.gpu_compute_ms = timings.compute_ms;
+                    candidate.gpu_readback_ms = timings.readback_ms;
+                    candidate.gpu_timestamp_ns = timings.timestamp_ns;
+                    candidate.score_backend = Some(
+                        if self.config.metrics.primary == PrimaryMetric::Ssimulacra2Inprocess {
+                            ActualScoreBackend::Ssimulacra2Inprocess
+                        } else {
+                            ActualScoreBackend::Gpu
+                        },
+                    );
+                    return Ok(score);
+                }
+                Err(error) => {
+                    if self.config.gpu.required {
+                        return Err(anyhow!(
+                            "GPU is required but GPU SSIMULACRA2 scoring failed: {error:#}"
+                        ));
+                    }
+                    let reason = format!("GPU SSIMULACRA2 scoring failed: {error:#}");
+                    candidate
+                        .warnings
+                        .push(format!("CPU scoring fallback: {reason}"));
+                    candidate.score_backend = Some(ActualScoreBackend::CpuFallback { reason });
+                    let cpu_ref = if let Some(existing) = original.ssimulacra2_reference() {
+                        existing
+                    } else {
+                        let _reserved = self.reserve_in_process_metric(original)?;
+                        let built = self.on_metric_pool(self.metric_threads, || {
+                            inprocess::build_reference(original)
+                        })??;
+                        original.set_ssimulacra2_reference(built);
+                        original
+                            .ssimulacra2_reference()
+                            .context("CPU SSIMULACRA2 reference missing after build")?
+                    };
+                    return self.score_ssimulacra2_in_process(cpu_ref, decoded);
+                }
+            }
+        }
+        let reference = if let Some(existing) = original.ssimulacra2_reference() {
+            existing
+        } else {
+            let _reserved = self.reserve_in_process_metric(original)?;
+            let built =
+                self.on_metric_pool(self.metric_threads, || inprocess::build_reference(original))??;
+            original.set_ssimulacra2_reference(built);
+            original
+                .ssimulacra2_reference()
+                .context("the SSIMULACRA2 reference was not prepared")?
+        };
+        let score = self.score_ssimulacra2_in_process(reference, decoded)?;
+        candidate.score_backend = Some(ActualScoreBackend::Ssimulacra2Inprocess);
+        Ok(score)
     }
 
     fn score_ssimulacra2_in_process(
@@ -400,13 +584,61 @@ impl Optimizer {
     fn reserve_in_process_metric(&self, image: &image::DynamicImage) -> Result<Permit<'_>> {
         let pixels = u64::from(image.width()) * u64::from(image.height());
         Ok(self.metric_memory.acquire(
-            memory::in_process_metric_bytes(pixels.min(FULL_SIZE_METRIC_PIXELS)),
-            Some(Instant::now() + self.config.candidate_timeout()),
+            memory::in_process_metric_bytes(memory::metric_pixels(pixels)),
+            Some(Instant::now() + self.config.candidate_timeout_for_pixels(pixels)),
         )?)
     }
 
-    /// Builds the in-process reference of an image and keeps it with the image.
-    pub(super) fn prepare_ssimulacra2_reference(&self, original: &OriginalImage) -> Result<()> {
+    /// Builds the in-process reference (GPU first when active and supported,
+    /// else CPU `fast-ssim2`) and keeps it with the image.
+    pub(super) fn prepare_ssimulacra2_reference(
+        &self,
+        original: &OriginalImage,
+        has_alpha: bool,
+    ) -> Result<()> {
+        if let Some(gpu) = self.compute.as_ref().as_gpu() {
+            let prepared = {
+                let pixels = u64::from(original.width()) * u64::from(original.height());
+                let metric_px = memory::metric_pixels(pixels);
+                let _reserved = self.metric_memory.acquire(
+                    memory::gpu_metric_bytes(metric_px),
+                    Some(Instant::now() + self.config.candidate_timeout_for_pixels(pixels)),
+                )?;
+                let metric = bounded_metric_image(original);
+                let (w, h) = metric.dimensions();
+                let color = metric.color();
+                let supported_8bit = color.bytes_per_pixel() == color.channel_count();
+                if w < 8 || h < 8 || !supported_8bit {
+                    Err(anyhow!(
+                        "GPU SSIMULACRA2 unsupported image ({w}x{h}, {color:?})"
+                    ))
+                } else if let image::DynamicImage::ImageRgba8(img) = metric.as_ref() {
+                    let _unit = work(1)?;
+                    gpu.prepare_ssim2_reference_rgba(img.as_raw(), w, h, has_alpha)
+                } else {
+                    let mut pack_buf = Vec::new();
+                    self.on_metric_pool(self.metric_threads, || {
+                        crate::scoring::pack_ssim2_rgba(&metric, &mut pack_buf);
+                    })?;
+                    let _unit = work(1)?;
+                    gpu.prepare_ssim2_reference_rgba(&pack_buf, w, h, has_alpha)
+                }
+            };
+            match prepared {
+                Ok(gpu_ref) => {
+                    original.set_gpu_ssim2_reference(Arc::new(gpu_ref));
+                    return Ok(());
+                }
+                Err(error) => {
+                    if self.config.gpu.required {
+                        return Err(anyhow!(
+                            "GPU is required but GPU SSIMULACRA2 reference preparation failed: {error:#}"
+                        ));
+                    }
+                    // Fall through to CPU `fast-ssim2` (e.g. 16-bit image or VRAM cap).
+                }
+            }
+        }
         let _reserved = self.reserve_in_process_metric(original)?;
         let reference =
             self.on_metric_pool(self.metric_threads, || inprocess::build_reference(original))??;
@@ -461,8 +693,7 @@ impl Drop for RemoveOnDrop<'_> {
 pub(super) fn write_metric_png(image: &image::DynamicImage, path: &Path) -> Result<()> {
     let _unit = work(1)?;
     let metric = bounded_metric_image(image);
-    metric
-        .save_with_format(path, image::ImageFormat::Png)
+    write_fast_png(&metric, path, &MetadataPayload::default())
         .with_context(|| format!("writing metric PNG {}", path.display()))
 }
 
@@ -480,6 +711,32 @@ pub(super) fn bounded_metric_image(image: &image::DynamicImage) -> Cow<'_, image
     }
     let (cell_width, cell_height) = (width / GRID, height / GRID);
     let (tile_width, tile_height) = (TILE.min(cell_width), TILE.min(cell_height));
+    if let image::DynamicImage::ImageRgb8(rgb) = image {
+        let out_w = tile_width * GRID;
+        let out_h = tile_height * GRID;
+        let mut mosaic = vec![0_u8; out_w as usize * out_h as usize * 3];
+        let src_raw = rgb.as_raw();
+        let src_stride = width as usize * 3;
+        let dst_stride = out_w as usize * 3;
+        let copy_len = tile_width as usize * 3;
+        for row in 0..GRID {
+            for column in 0..GRID {
+                let src_x = (cell_width * column + (cell_width - tile_width) / 2) as usize * 3;
+                let src_y = (cell_height * row + (cell_height - tile_height) / 2) as usize;
+                let dst_x = (tile_width * column) as usize * 3;
+                let dst_y = (tile_height * row) as usize;
+                for dy in 0..tile_height as usize {
+                    let s = (src_y + dy) * src_stride + src_x;
+                    let d = (dst_y + dy) * dst_stride + dst_x;
+                    mosaic[d..d + copy_len].copy_from_slice(&src_raw[s..s + copy_len]);
+                }
+            }
+        }
+        return Cow::Owned(image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(out_w, out_h, mosaic)
+                .expect("mosaic RGB buffer matches its dimensions"),
+        ));
+    }
     let mut mosaic = image::RgbaImage::new(tile_width * GRID, tile_height * GRID);
     for row in 0..GRID {
         for column in 0..GRID {

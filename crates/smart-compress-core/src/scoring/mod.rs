@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use image::RgbaImage;
 use smart_compress_metrics::QualityScore;
@@ -11,6 +11,8 @@ mod dimensions;
 mod prepare;
 mod score;
 mod shaders;
+mod ssim2_gpu;
+mod ssim2_shaders;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +20,7 @@ pub(crate) use cpu::box_downsample;
 pub use cpu::{CpuRayonBackend, OriginalImage};
 pub use dimensions::FULL_SIZE_METRIC_PIXELS;
 pub(crate) use dimensions::bounded_metric_dimensions;
+pub use ssim2_gpu::{GpuSsim2Reference, pack_ssim2_rgba};
 
 pub struct GpuWgpuBackend {
     device: wgpu::Device,
@@ -26,6 +29,11 @@ pub struct GpuWgpuBackend {
     metric_bind_group_layout: wgpu::BindGroupLayout,
     transform_pipeline: wgpu::ComputePipeline,
     transform_bind_group_layout: wgpu::BindGroupLayout,
+    ssim2_pipelines: OnceLock<ssim2_gpu::Ssim2GpuPipelines>,
+    /// Serializes `queue.submit` + `map_async` + `device.poll` across concurrent
+    /// image threads so `wgpu` / Vulkan poll wakeups cannot race across images.
+    gpu_submit_lock: Mutex<()>,
+    max_vram_bytes: Option<u64>,
     max_dispatch_bytes: Option<u64>,
     adapter_report: GpuAdapterReport,
 }
@@ -191,14 +199,21 @@ impl GpuWgpuBackend {
                 label: Some("smart-compress-pass-timestamps-encoder"),
             });
         encoder.copy_buffer_to_buffer(&timer.resolved, 0, &timer.readback, 0, GPU_TIMESTAMP_BYTES);
-        self.queue.submit([encoder.finish()]);
+        let _gpu_guard = self
+            .gpu_submit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let submission = self.queue.submit([encoder.finish()]);
         let slice = timer.readback.slice(..);
         let (sender, receiver) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map_err(anyhow::Error::from)?;
         receiver.recv()??;
 

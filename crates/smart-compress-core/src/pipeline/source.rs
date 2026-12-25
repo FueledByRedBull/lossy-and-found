@@ -1,7 +1,8 @@
 use std::{ffi::OsString, fs, path::Path};
 
 use anyhow::{Context, Result, anyhow};
-use smart_compress_codecs::run_process;
+use rayon::prelude::*;
+use smart_compress_codecs::run_process_threads;
 
 use super::{Optimizer, work};
 use crate::{
@@ -93,6 +94,7 @@ impl Optimizer {
                 validate_decoder_dimensions(width, height, limits)?;
                 // At most 8 bits a sample unless the header says more, four samples a pixel.
                 let wide = probe
+                    .as_ref()
                     .and_then(|probe| probe.bit_depth)
                     .is_some_and(|bits| bits > 8);
                 let decoded_bytes = u64::from(width) * u64::from(height) * if wide { 8 } else { 4 };
@@ -111,11 +113,24 @@ impl Optimizer {
                 .ok_or_else(|| anyhow!("avifdec is not available"))?;
             let temp = tempfile::tempdir().context("creating AVIF decode directory")?;
             let decoded_path = temp.path().join("source.png");
-            run_process(
+            let threads = self.config.workers.clamp(1, 4);
+            let decode_pixels = probe
+                .as_ref()
+                .and_then(|probe| probe.dimensions)
+                .map(|(width, height)| u64::from(width) * u64::from(height))
+                .unwrap_or(0);
+            let timeout = if decode_pixels > 0 {
+                self.config.candidate_timeout_for_pixels(decode_pixels)
+            } else {
+                self.config.candidate_timeout()
+            };
+            run_process_threads(
                 tool,
                 &[
+                    OsString::from("-j"),
+                    OsString::from(threads.to_string()),
                     OsString::from("--png-compress"),
-                    OsString::from("1"),
+                    OsString::from("0"),
                     // The tool refuses what the configured limits refuse, not only its own.
                     OsString::from("--size-limit"),
                     OsString::from(self.config.max_pixels.min(u64::from(u32::MAX)).to_string()),
@@ -129,7 +144,8 @@ impl Optimizer {
                     std::path::absolute(input)?.into_os_string(),
                     decoded_path.as_os_str().to_os_string(),
                 ],
-                self.config.candidate_timeout(),
+                timeout,
+                threads,
             )?;
             let _unit = work(1)?;
             let mut decoded =
@@ -158,7 +174,7 @@ impl Optimizer {
         match &self.config.alpha {
             AlphaPolicy::Preserve => Ok(None),
             AlphaPolicy::Auto => {
-                let opaque = image.to_rgba16().pixels().all(|pixel| pixel[3] == u16::MAX);
+                let opaque = is_all_opaque(image);
                 Ok(opaque.then(|| {
                     if deep {
                         image::DynamicImage::ImageRgb16(image.to_rgb16())
@@ -216,6 +232,36 @@ pub(super) fn external_tools_accept_input(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn channel_all_max<T: Copy + Eq + Sync>(
+    raw: &[T],
+    channels: usize,
+    alpha_idx: usize,
+    max: T,
+) -> bool {
+    const PIXELS_PER_CHUNK: usize = 16_384;
+    let chunk_len = channels * PIXELS_PER_CHUNK;
+    let chunks = raw.chunks_exact(chunk_len);
+    let remainder = chunks.remainder();
+    remainder
+        .chunks_exact(channels)
+        .all(|pixel| pixel[alpha_idx] == max)
+        && raw.par_chunks_exact(chunk_len).all(|chunk| {
+            chunk
+                .chunks_exact(channels)
+                .all(|pixel| pixel[alpha_idx] == max)
+        })
+}
+
+fn is_all_opaque(image: &image::DynamicImage) -> bool {
+    match image {
+        image::DynamicImage::ImageRgba8(buf) => channel_all_max(buf.as_raw(), 4, 3, u8::MAX),
+        image::DynamicImage::ImageLumaA8(buf) => channel_all_max(buf.as_raw(), 2, 1, u8::MAX),
+        image::DynamicImage::ImageRgba16(buf) => channel_all_max(buf.as_raw(), 4, 3, u16::MAX),
+        image::DynamicImage::ImageLumaA16(buf) => channel_all_max(buf.as_raw(), 2, 1, u16::MAX),
+        _ => true,
+    }
+}
+
 fn parse_hex_color(value: &str) -> Result<[u8; 3]> {
     let hex = value.trim().trim_start_matches('#');
     anyhow::ensure!(
@@ -224,4 +270,51 @@ fn parse_hex_color(value: &str) -> Result<[u8; 3]> {
     );
     let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16);
     Ok([channel(0)?, channel(2)?, channel(4)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageBuffer, LumaA, Rgba};
+
+    #[test]
+    fn is_all_opaque_handles_8bit_and_16bit_without_widening() {
+        let opaque_rgba8 = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            200,
+            100,
+            Rgba([10, 20, 30, u8::MAX]),
+        ));
+        assert!(is_all_opaque(&opaque_rgba8));
+
+        let mut trans_buf = ImageBuffer::from_pixel(200, 100, Rgba([10, 20, 30, u8::MAX]));
+        trans_buf.put_pixel(199, 99, Rgba([10, 20, 30, 254]));
+        assert!(!is_all_opaque(&DynamicImage::ImageRgba8(trans_buf)));
+
+        let opaque_la8 =
+            DynamicImage::ImageLumaA8(ImageBuffer::from_pixel(16, 16, LumaA([128, u8::MAX])));
+        assert!(is_all_opaque(&opaque_la8));
+
+        let mut trans_la8 = ImageBuffer::from_pixel(16, 16, LumaA([128, u8::MAX]));
+        trans_la8.put_pixel(0, 0, LumaA([128, 0]));
+        assert!(!is_all_opaque(&DynamicImage::ImageLumaA8(trans_la8)));
+
+        let opaque_rgba16 = DynamicImage::ImageRgba16(ImageBuffer::from_pixel(
+            16,
+            16,
+            Rgba([1000, 2000, 3000, u16::MAX]),
+        ));
+        assert!(is_all_opaque(&opaque_rgba16));
+
+        let mut trans_rgba16 = ImageBuffer::from_pixel(16, 16, Rgba([1000, 2000, 3000, u16::MAX]));
+        trans_rgba16.put_pixel(15, 15, Rgba([1000, 2000, 3000, u16::MAX - 1]));
+        assert!(!is_all_opaque(&DynamicImage::ImageRgba16(trans_rgba16)));
+
+        let opaque_la16 =
+            DynamicImage::ImageLumaA16(ImageBuffer::from_pixel(16, 16, LumaA([500, u16::MAX])));
+        assert!(is_all_opaque(&opaque_la16));
+
+        let mut trans_la16 = ImageBuffer::from_pixel(16, 16, LumaA([500, u16::MAX]));
+        trans_la16.put_pixel(8, 8, LumaA([500, 123]));
+        assert!(!is_all_opaque(&DynamicImage::ImageLumaA16(trans_la16)));
+    }
 }

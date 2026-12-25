@@ -20,13 +20,13 @@ impl Optimizer {
     ) -> Vec<(Codec, EncoderSettings)> {
         let mut plan = Vec::new();
         let speed = self.config.speed;
-        let large_lossy_source = probe.pixels > 50_000_000
-            && probe
-                .format
-                .as_deref()
-                .is_some_and(|format| format.eq_ignore_ascii_case("Jpeg"))
-            && !probe.has_alpha
-            && !matches!(self.config.target, crate::config::TargetPolicy::Archive);
+        let is_jpeg = probe
+            .format
+            .as_deref()
+            .is_some_and(|format| format.eq_ignore_ascii_case("Jpeg"));
+        let large_non_archive = probe.pixels > 50_000_000
+            && !matches!(self.config.target, crate::config::TargetPolicy::Archive)
+            && !self.config.verbose;
         for codec in self
             .config
             .formats
@@ -39,12 +39,18 @@ impl Optimizer {
             {
                 continue;
             }
+            if codec
+                .max_dimension()
+                .is_some_and(|max| probe.width > max || probe.height > max)
+            {
+                continue;
+            }
             if !self.backend.tools().available_for(codec) {
                 continue;
             }
             match codec {
                 Codec::Png => {
-                    if !large_lossy_source {
+                    if !large_non_archive {
                         plan.push((codec, EncoderSettings::Lossless));
                         if self.backend.tools().pngquant.enabled
                             && probe
@@ -63,8 +69,19 @@ impl Optimizer {
                         plan.push((codec, settings));
                     }
                 }
-                Codec::Webp | Codec::Avif | Codec::Jxl => {
-                    if !large_lossy_source {
+                Codec::Webp | Codec::Avif => {
+                    if !large_non_archive {
+                        plan.push((codec, EncoderSettings::Lossless));
+                    }
+                    for settings in lossy_settings(speed, codec, predicted) {
+                        plan.push((codec, settings));
+                    }
+                }
+                Codec::Jxl => {
+                    // Keep JXL lossless on large opaque JPEGs: `cjxl -d 0
+                    // --lossless_jpeg=1` runs in seconds and shrinks them ~18%
+                    // with zero quality loss.
+                    if !large_non_archive || (is_jpeg && !probe.has_alpha) {
                         plan.push((codec, EncoderSettings::Lossless));
                     }
                     for settings in lossy_settings(speed, codec, predicted) {
@@ -90,13 +107,20 @@ impl Optimizer {
                     && matches!(self.config.alpha, AlphaPolicy::Preserve)
                 {
                     format!("{name} cannot store transparency (try --alpha flatten)")
+                } else if let Some(max) = codec.max_dimension()
+                    && (probe.width > max || probe.height > max)
+                {
+                    format!(
+                        "{name} supports at most {max} px per side; image is {}x{}",
+                        probe.width, probe.height
+                    )
                 } else if !missing.is_empty() {
                     format!(
                         "{name} needs {}, which was not found",
                         missing.join(" and ")
                     )
                 } else {
-                    format!("{name} is not tried on a very large JPEG")
+                    format!("{name} is not tried on a very large image")
                 }
             })
             .collect::<Vec<_>>()

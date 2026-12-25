@@ -1,5 +1,7 @@
 # Build output
 /target/
+/dist/
+/.handoff/
 
 # Third-party programs: tools/fetch-tools.ps1 installs them into tools/, so
 # everything there is ignored (including a tools/downloads/ folder of old
@@ -22,13 +24,25 @@
 *.avif
 *.jxl
 *.heic
+*.heif
 *.tif
 *.tiff
 *.bmp
 *.gif
+*.dng
+*.raw
+*.cr2
+*.nef
+*.arw
+*.psd
+*.mp4
+*.mov
+report.json
+benchmark-results.json
 !/tests/fixtures/*
 !/samples/photos/*
 !/docs/panel.png
+!/tests/snapshots/*
 
 # The default output folder of the program, wherever it was run. It comes
 # after the exceptions above so that it also holds inside them.
