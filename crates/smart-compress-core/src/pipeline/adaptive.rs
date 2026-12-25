@@ -35,7 +35,7 @@ use super::{
     inprocess,
     plan::{is_lossless_probe, lossless_gate},
     score::RemoveOnDrop,
-    search::{BracketEnd, log_gap, pchip_or_log_gap_crossing},
+    search::{BracketEnd, pchip_or_log_gap_crossing, two_point_crossing_t},
     stages::SearchContext,
     wait_stop_reason,
 };
@@ -44,6 +44,7 @@ use crate::{
     config::SpeedPreset,
     decision::{AcceptedCandidate, DecisionPolicy},
     report::ImageReport,
+    scoring::MetricTileRect,
 };
 
 /// Minimum pixel count for the fast lossless WebP crop gate.
@@ -55,9 +56,28 @@ const CROP_GRID: u32 = 3;
 const CROP_TILE: u32 = 256;
 /// Safety multiplier matching `LOSSLESS_GATE_MARGIN` in `plan.rs`.
 const CROP_GATE_MARGIN: f64 = 3.0;
-/// A codec whose probe-effort reference size exceeds `live_best` by more than
-/// this factor is unlikely to close the gap at final effort and skips polish.
-const POLISH_COMPETITIVENESS_FACTOR: f64 = 0.85;
+/// Non-monotonic file-size jitter tolerance (4%) for probe-effort aborts when
+/// no separate polish pass follows.
+const NON_MONOTONE_SIZE_MARGIN: f64 = 0.96;
+
+/// Optimistic size factor applied to a codec's probe-effort size when deciding
+/// whether final-effort (and optional 10-bit AVIF) polish can still beat
+/// `live_best`. AVIF (speed 8->6 / 6->4 + 10-bit) and JXL (e3->e5 / e5->e7)
+/// can drop 20–28% on noisy or grainy photos.
+pub(super) fn polish_competitiveness_factor(
+    codec: Codec,
+    speed: SpeedPreset,
+    wants_10bit_avif: bool,
+) -> f64 {
+    match (codec, speed, wants_10bit_avif) {
+        (Codec::Avif, SpeedPreset::Exhaustive, true) => 0.70,
+        (Codec::Avif, SpeedPreset::Balanced, true) => 0.72,
+        (Codec::Avif, _, false) => 0.78,
+        (Codec::Jxl, SpeedPreset::Exhaustive, _) => 0.78,
+        (Codec::Jxl, SpeedPreset::Balanced, _) => 0.80,
+        _ => 0.85,
+    }
+}
 
 struct AdaptiveState {
     live_best: Mutex<Option<AcceptedCandidate>>,
@@ -194,6 +214,70 @@ pub(super) fn crop_gate_skips(
         return false;
     }
     !(codec == Codec::Jxl && has_raw_jpeg_source)
+}
+
+/// Builds a compact `768x768` warm-start mosaic centred inside the image's
+/// energy-stratified `3x3` metric tiles so warm-start `q0` samples the same
+/// high-detail regions as full-resolution scoring.
+fn build_warm_start_mosaic(image: &DynamicImage, metric_tiles: &[MetricTileRect]) -> DynamicImage {
+    if metric_tiles.len() != (CROP_GRID * CROP_GRID) as usize {
+        return build_crop_mosaic(image, CROP_GRID, CROP_TILE);
+    }
+    let tile_w = CROP_TILE.min(metric_tiles[0].width);
+    let tile_h = CROP_TILE.min(metric_tiles[0].height);
+    let out_w = tile_w * CROP_GRID;
+    let out_h = tile_h * CROP_GRID;
+    let (img_w, _) = image.dimensions();
+
+    if let DynamicImage::ImageRgb8(rgb) = image {
+        let mut mosaic = vec![0_u8; out_w as usize * out_h as usize * 3];
+        let src_raw = rgb.as_raw();
+        let src_stride = img_w as usize * 3;
+        let dst_stride = out_w as usize * 3;
+        let copy_len = tile_w as usize * 3;
+        for (idx, rect) in metric_tiles.iter().enumerate() {
+            let row = idx as u32 / CROP_GRID;
+            let col = idx as u32 % CROP_GRID;
+            let src_x = (rect.x + (rect.width - tile_w) / 2) as usize * 3;
+            let src_y = (rect.y + (rect.height - tile_h) / 2) as usize;
+            let dst_x = (tile_w * col) as usize * 3;
+            let dst_y = (tile_h * row) as usize;
+            for dy in 0..tile_h as usize {
+                let s = (src_y + dy) * src_stride + src_x;
+                let d = (dst_y + dy) * dst_stride + dst_x;
+                mosaic[d..d + copy_len].copy_from_slice(&src_raw[s..s + copy_len]);
+            }
+        }
+        return DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(out_w, out_h, mosaic)
+                .expect("warm-start mosaic RGB buffer matches dimensions"),
+        );
+    }
+
+    let mut mosaic = image::RgbaImage::new(out_w, out_h);
+    for (idx, rect) in metric_tiles.iter().enumerate() {
+        let row = idx as u32 / CROP_GRID;
+        let col = idx as u32 % CROP_GRID;
+        let sub = image
+            .crop_imm(
+                rect.x + (rect.width - tile_w) / 2,
+                rect.y + (rect.height - tile_h) / 2,
+                tile_w,
+                tile_h,
+            )
+            .to_rgba8();
+        image::imageops::replace(
+            &mut mosaic,
+            &sub,
+            i64::from(tile_w * col),
+            i64::from(tile_h * row),
+        );
+    }
+    if image.color().has_alpha() {
+        DynamicImage::ImageRgba8(mosaic)
+    } else {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(mosaic).to_rgb8())
+    }
 }
 
 /// Builds a compact mosaic of `grid x grid` centered tiles of up to `tile` px
@@ -508,7 +592,7 @@ impl Optimizer {
         let Some(cwebp) = &self.backend.tools().cwebp.path else {
             return false;
         };
-        let crop = build_crop_mosaic(ctx.original, CROP_GRID, CROP_TILE);
+        let crop = build_warm_start_mosaic(ctx.original, ctx.original.metric_tiles());
         let crop_pixels = u64::from(crop.width()) * u64::from(crop.height());
         if crop_pixels == 0 {
             return false;
@@ -590,7 +674,7 @@ impl Optimizer {
         {
             return starts;
         }
-        let crop = build_crop_mosaic(ctx.original, CROP_GRID, CROP_TILE);
+        let crop = build_warm_start_mosaic(ctx.original, ctx.original.metric_tiles());
         if crop.width() < 8 || crop.height() < 8 {
             return starts;
         }
@@ -724,15 +808,10 @@ impl Optimizer {
         } else {
             (q2, s2, q1, s1)
         };
-        if hi_s <= lo_s {
+        let Some(t) = two_point_crossing_t(lo_s, hi_s, floor) else {
             return Some(q1);
-        }
-        let (y_lo, y_hi, y_fl) = (log_gap(lo_s), log_gap(hi_s), log_gap(floor));
-        let denom = y_hi - y_lo;
-        if denom.abs() <= 1e-6 {
-            return Some(q1);
-        }
-        let t = ((y_fl - y_lo) / denom).clamp(-0.6, 1.6);
+        };
+        let t = t.clamp(-0.6, 1.6);
         let est = f32::from(lo_q) + t * (f32::from(hi_q) - f32::from(lo_q));
         Some(est.round().clamp(1.0, f32::from(q_max)) as u8)
     }
@@ -833,6 +912,8 @@ impl Optimizer {
             && is_8bit
             && !self.config.gpu.required;
         let needs_polish = final_effort != probe_effort || wants_10bit_avif;
+        let polish_factor =
+            polish_competitiveness_factor(codec, self.config.speed, wants_10bit_avif);
         let mut points: Vec<(u8, f32)> = Vec::new();
         let mut seen: HashSet<u8> = HashSet::new();
         let mut low: Option<BracketEnd> = None;
@@ -840,20 +921,26 @@ impl Optimizer {
         let mut dominated_above_low: u32 = 0;
         let mut best_pass: Option<(u8, u64, f32)> = None;
         let mut monotone_aborted = false;
+        let mut non_monotonic = false;
         let mut q = q0.clamp(1, q_max);
 
         for _ in 0..max_probes {
             if state.should_stop(self, ctx) {
                 return;
             }
-            // Pre-encode lower-bound prune: higher q can only be larger.
+            // Pre-encode lower-bound prune: higher q is unlikely to beat
+            // live_best once even an optimistic margin on `low_size` loses.
             if let Some(low_end) = low
                 && let Some(low_size) = low_end.size
                 && let Some(best) = state.live_best_snapshot()
-                && !ctx.policy.candidate_can_beat(low_size, Some(&best), codec)
+                && !ctx.policy.candidate_can_beat(
+                    (low_size as f64 * NON_MONOTONE_SIZE_MARGIN) as u64,
+                    Some(&best),
+                    codec,
+                )
             {
                 let polish_can_beat = needs_polish && {
-                    let optimistic = (low_size as f64 * POLISH_COMPETITIVENESS_FACTOR) as u64;
+                    let optimistic = (low_size as f64 * polish_factor) as u64;
                     ctx.policy
                         .candidate_can_beat(optimistic, Some(&best), codec)
                 };
@@ -888,6 +975,12 @@ impl Optimizer {
             state.record(ctx.policy, candidate);
 
             if let Some(s) = score {
+                if points
+                    .iter()
+                    .any(|&(pq, ps)| (pq < q && s < ps - 0.1) || (pq > q && ps < s - 0.1))
+                {
+                    non_monotonic = true;
+                }
                 points.push((q, s));
             }
             match &status {
@@ -901,6 +994,19 @@ impl Optimizer {
                     if high.is_none_or(|h| q < h.quality) {
                         high = Some(end);
                     }
+                    if low.is_some_and(|l| q <= l.quality) {
+                        non_monotonic = true;
+                        // Keep `low < high` valid instead of collapsing the bracket.
+                        low = points
+                            .iter()
+                            .filter(|&&(pq, ps)| pq < q && ps < floor)
+                            .max_by_key(|&&(pq, _)| pq)
+                            .map(|&(pq, ps)| BracketEnd {
+                                quality: pq,
+                                score: Some(ps),
+                                size: None,
+                            });
+                    }
                     if let (Some(sz), Some(s)) = (size, score)
                         && best_pass.is_none_or(|p| sz < p.1)
                     {
@@ -913,20 +1019,27 @@ impl Optimizer {
                         score,
                         size,
                     };
-                    if low.is_none_or(|l| q > l.quality) {
+                    if high.is_some_and(|h| q >= h.quality) {
+                        // Local non-monotonic dip above a passing/dominated quality:
+                        // do not invert `low >= high` and terminate early.
+                        non_monotonic = true;
+                    } else if low.is_none_or(|l| q > l.quality) {
                         low = Some(end);
                         dominated_above_low = 0;
                     }
-                    // Live monotonicity abort: if this failing q is already too
-                    // large to beat live_best, no higher q can win at probe
-                    // effort. When polish can still close the gap (0.85x), stop
-                    // probing and jump straight to Step 3 polish.
-                    if let Some(sz) = size
+                    // Live monotonicity abort: if this failing q (with jitter/polish
+                    // margin) is already too large to beat live_best, stop probing.
+                    if high.is_none_or(|h| q < h.quality)
+                        && let Some(sz) = size
                         && let Some(best) = state.live_best_snapshot()
-                        && !ctx.policy.candidate_can_beat(sz, Some(&best), codec)
+                        && !ctx.policy.candidate_can_beat(
+                            (sz as f64 * NON_MONOTONE_SIZE_MARGIN) as u64,
+                            Some(&best),
+                            codec,
+                        )
                     {
                         let polish_can_beat = needs_polish && {
-                            let optimistic = (sz as f64 * POLISH_COMPETITIVENESS_FACTOR) as u64;
+                            let optimistic = (sz as f64 * polish_factor) as u64;
                             ctx.policy
                                 .candidate_can_beat(optimistic, Some(&best), codec)
                         };
@@ -971,7 +1084,8 @@ impl Optimizer {
             }
 
             // Convergence checks.
-            if let Some((_, _, bp_score)) = best_pass
+            if !non_monotonic
+                && let Some((_, _, bp_score)) = best_pass
                 && bp_score <= floor + tol
             {
                 break;
@@ -1037,6 +1151,58 @@ impl Optimizer {
             return;
         }
 
+        // Targeted recovery probes when non-monotonicity occurred or when
+        // cjpegli landed on q90 (4:4:4) without checking q89 (4:2:0).
+        let mut recovery_qs: Vec<u8> = Vec::new();
+        if let Some((bp_q, _, _)) = best_pass {
+            if codec == Codec::Jpeg && ctx.is_photo && bp_q == 90 && !seen.contains(&89) {
+                recovery_qs.push(89);
+            }
+            if non_monotonic {
+                for delta in [1_u8, 2] {
+                    let cand_q = bp_q.saturating_sub(delta);
+                    if cand_q >= 1 && !seen.contains(&cand_q) && !recovery_qs.contains(&cand_q) {
+                        recovery_qs.push(cand_q);
+                    }
+                }
+            }
+        }
+        for rec_q in recovery_qs.into_iter().take(2) {
+            if state.should_stop(self, ctx) || !seen.insert(rec_q) || !state.reserve_attempt(self) {
+                break;
+            }
+            if let Err(ended) = self.wait_for_temp_room(ctx.image_deadline, ctx.waited) {
+                state.set_stop(wait_stop_reason(ended, self.config.max_image_time));
+                return;
+            }
+            let idx = state.next_index.fetch_add(1, Ordering::Relaxed);
+            let peers = state.active_codecs.load(Ordering::Relaxed).max(1);
+            let live = state.live_best_snapshot();
+            let settings = EncoderSettings::Quality {
+                quality: rec_q,
+                effort: probe_effort,
+            };
+            let Some(candidate) = self
+                .score_candidate_report(ctx.request(idx, codec, settings, peers), live.as_ref())
+            else {
+                return;
+            };
+            let status = candidate.status.clone();
+            let score = candidate.quality.map(|qual| qual.overall);
+            let size = candidate.size_bytes;
+            state.record(ctx.policy, candidate);
+            if matches!(status, CandidateStatus::Accepted)
+                && let (Some(sz), Some(s)) = (size, score)
+                && best_pass.is_none_or(|p| sz < p.1)
+            {
+                best_pass = Some((rec_q, sz, s));
+            }
+        }
+
+        if state.should_stop(self, ctx) {
+            return;
+        }
+
         // Step 3: Selective high-effort final polish (+ 10-bit AVIF polish).
         if !needs_polish {
             return;
@@ -1046,10 +1212,10 @@ impl Optimizer {
         if !has_clue {
             return;
         }
-        // Competitiveness gate: skip polish if >15% behind live_best.
+        // Competitiveness gate: per-codec/speed/10-bit optimistic size margin.
         let probe_ref_size = best_pass.map(|p| p.1).or_else(|| low.and_then(|l| l.size));
         if let (Some(sz), Some(best)) = (probe_ref_size, state.live_best_snapshot()) {
-            let optimistic = (sz as f64 * POLISH_COMPETITIVENESS_FACTOR) as u64;
+            let optimistic = (sz as f64 * polish_factor) as u64;
             if !ctx
                 .policy
                 .candidate_can_beat(optimistic, Some(&best), codec)

@@ -7,7 +7,9 @@ use fast_ssim2::Ssimulacra2Reference;
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use smart_compress_metrics::{MetricError, QualityScore, score_rgba};
 
-use super::{GpuSsim2Reference, dimensions::bounded_metric_dimensions};
+use super::{
+    GpuSsim2Reference, MetricTileRect, dimensions::bounded_metric_dimensions, select_metric_tiles,
+};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuRayonBackend;
@@ -55,7 +57,8 @@ pub struct OriginalImage {
     image: DynamicImage,
     full: OnceLock<RgbaImage>,
     metric: OnceLock<RgbaImage>,
-    ssimulacra2: OnceLock<Ssimulacra2Reference>,
+    metric_tiles: OnceLock<Vec<MetricTileRect>>,
+    ssimulacra2: OnceLock<Vec<Ssimulacra2Reference>>,
     gpu_ssim2: OnceLock<Arc<GpuSsim2Reference>>,
 }
 
@@ -65,6 +68,7 @@ impl From<DynamicImage> for OriginalImage {
             image,
             full: OnceLock::new(),
             metric: OnceLock::new(),
+            metric_tiles: OnceLock::new(),
             ssimulacra2: OnceLock::new(),
             gpu_ssim2: OnceLock::new(),
         }
@@ -84,12 +88,24 @@ impl OriginalImage {
         self.full.get_or_init(|| self.image.to_rgba8())
     }
 
-    pub fn ssimulacra2_reference(&self) -> Option<&Ssimulacra2Reference> {
-        self.ssimulacra2.get()
+    /// Deterministic metric tile plan for this image: a single full-frame rect
+    /// at or below 16 MP, or up to 9 independent energy-stratified tiles above
+    /// 16 MP.
+    pub fn metric_tiles(&self) -> &[MetricTileRect] {
+        self.metric_tiles
+            .get_or_init(|| select_metric_tiles(&self.image))
     }
 
-    pub fn set_ssimulacra2_reference(&self, reference: Ssimulacra2Reference) {
-        let _ = self.ssimulacra2.set(reference);
+    pub fn is_tiled_metric(&self) -> bool {
+        self.metric_tiles().len() > 1
+    }
+
+    pub fn ssimulacra2_references(&self) -> Option<&[Ssimulacra2Reference]> {
+        self.ssimulacra2.get().map(Vec::as_slice)
+    }
+
+    pub fn set_ssimulacra2_references(&self, references: Vec<Ssimulacra2Reference>) {
+        let _ = self.ssimulacra2.set(references);
     }
 
     pub fn gpu_ssim2_reference(&self) -> Option<&GpuSsim2Reference> {

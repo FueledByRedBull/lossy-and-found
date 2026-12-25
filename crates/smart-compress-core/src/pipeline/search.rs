@@ -556,10 +556,30 @@ pub(super) struct QualityBracket {
     pub(super) seen: HashSet<u8>,
 }
 
+/// Threshold above which `ln(100 - score)` approaches its singularity and hits
+/// the `0.05` clamp; fall back to linear score interpolation instead.
+pub(super) const LOG_GAP_SATURATION_THRESHOLD: f32 = 99.5;
+
 /// Log-gap transform mapping SSIMULACRA2 scores onto a nearly linear quality
 /// axis as scores approach 100.
 pub(super) fn log_gap(score: f32) -> f32 {
     (100.0 - score).max(0.05).ln()
+}
+
+/// Computes the fractional parameter `t` where a two-point curve between
+/// `(lo_s)` and `(hi_s)` crosses `floor`. Uses log-gap space away from the
+/// `100.0` asymptote and falls back to linear score interpolation when either
+/// endpoint or `floor` sits at or above [`LOG_GAP_SATURATION_THRESHOLD`].
+pub(super) fn two_point_crossing_t(lo_s: f32, hi_s: f32, floor: f32) -> Option<f32> {
+    if hi_s <= lo_s {
+        return None;
+    }
+    if hi_s >= LOG_GAP_SATURATION_THRESHOLD || floor >= LOG_GAP_SATURATION_THRESHOLD {
+        return Some((floor - lo_s) / (hi_s - lo_s));
+    }
+    let (y_lo, y_hi, y_fl) = (log_gap(lo_s), log_gap(hi_s), log_gap(floor));
+    let denom = y_hi - y_lo;
+    (denom.abs() > 1e-6).then_some((y_fl - y_lo) / denom)
 }
 
 /// Estimates the quality where the score reaches `floor` inside `[low, high]`.
@@ -568,10 +588,11 @@ pub(super) fn log_gap(score: f32) -> f32 {
 ///   bracketing `floor`, uses Fritsch–Carlson monotone cubic Hermite (PCHIP)
 ///   interpolation evaluating `quality(floor)` directly with tangent clamping
 ///   (`alpha^2 + beta^2 <= 9.0`) to prevent overshoot.
-/// - When 2 bracketing scored points are available, interpolates linearly in
-///   log-gap space `ln(100 - score)`.
+/// - When 2 bracketing scored points are available, interpolates in log-gap
+///   space `ln(100 - score)`, switching to linear score interpolation when
+///   `high.score >= 99.5` so the `log_gap` clamp does not skew the estimate.
 /// - When `high` is unscored (oversize/dominated), steps upward from `low`
-///   using a prior log-gap slope or the bracket midpoint, never below `low`.
+///   using a prior slope or the bracket midpoint, never below `low`.
 pub(super) fn pchip_or_log_gap_crossing(
     points: &[(u8, f32)],
     low: BracketEnd,
@@ -604,16 +625,11 @@ pub(super) fn pchip_or_log_gap_crossing(
         }
     }
 
-    // 2-point log-gap interpolation between scored `low` and `high`.
+    // 2-point interpolation between scored `low` and `high`.
     if let (Some(s_lo), Some(s_hi)) = (low.score, high.score)
-        && s_hi > s_lo
+        && let Some(t) = two_point_crossing_t(s_lo, s_hi, floor)
     {
-        let (y_lo, y_hi, y_fl) = (log_gap(s_lo), log_gap(s_hi), log_gap(floor));
-        let denom = y_hi - y_lo;
-        if denom.abs() > 1e-6 {
-            let t = (y_fl - y_lo) / denom;
-            return (low_q + t * (high_q - low_q)).clamp(low_q, high_q);
-        }
+        return (low_q + t * (high_q - low_q)).clamp(low_q, high_q);
     }
 
     // Fallback when `high` was rejected oversize unscored (or flat): use a
@@ -625,11 +641,11 @@ pub(super) fn pchip_or_log_gap_crossing(
             .max_by_key(|&&(q, _)| q)
             .copied();
         if let Some((q_prev, s_prev)) = below {
-            let (y_prev, y_lo, y_fl) = (log_gap(s_prev), log_gap(s_lo), log_gap(floor));
-            let dy = y_lo - y_prev;
             let dq = low_q - f32::from(q_prev);
-            if dy < -1e-6 && dq > 0.0 {
-                let est = low_q + (y_fl - y_lo) * (dq / dy);
+            if dq > 0.0
+                && let Some(t) = two_point_crossing_t(s_prev, s_lo, floor)
+            {
+                let est = f32::from(q_prev) + t * dq;
                 return est.clamp(low_q, high_q);
             }
         }

@@ -25,8 +25,8 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lossy colour AVIF encodes now use 4:2:0 chroma subsampling (`-y 420`) and greyscale encodes use `-y 400`, instead of defaulting to 4:4:4 from PNG inputs.
 - Lossy JPEG encodes with `cjpegli` below quality 90 use 4:2:0 chroma subsampling for photographs.
 - JPEG photos larger than 2 MP use a fast 768x768 lossless WebP crop gate instead of encoding a full-frame lossless WebP probe.
-- Images larger than 16 MP warm-start each lossy codec from a 768x768 tile mosaic before full-resolution encoding.
-- Memory accounting above 16 MP separates full-resolution buffers from mosaic-resolution metric buffers, and per-candidate timeouts scale with pixel count.
+- Images larger than 16 MP are scored on up to nine independent full-resolution 1024 px tiles chosen by gradient energy inside each cell of a 3x3 grid (eliminating cross-tile pyramid and blur seam distortion), combined with a mean plus fourth-power error norm across GPU, CPU, and external SSIMULACRA2 (`score-v11`), and warm-started on those same tile locations before full-resolution encoding.
+- Memory accounting above 16 MP separates full-resolution buffers from tile-resolution metric buffers (including alpha and alpha-edge checks), and per-candidate timeouts scale with pixel count.
 - `gui.cmd` now prefers a prebuilt `dist\smart-compress-app.exe` before checking `target\release` or compiling from source.
 - Tool discovery at startup runs in parallel alongside GPU adapter detection, and the candidate cache hashes artifacts in a single pass.
 
@@ -39,6 +39,7 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed cache hash mismatches leaving stale files at the destination path.
 - Fixed `NaN%` display on zero-byte files and outdated default quality floor hints in the control panel.
 - Fixed `tools/package-release.ps1` nesting `docs/` when run into an existing output directory.
+- Fixed near-100 log-gap interpolation skew, adaptive bracket collapse on non-monotonic quality curves (including the `cjpegli` q89/q90 4:2:0 switch), and overly aggressive polish pruning for 10-bit AVIF and JPEG XL effort jumps.
 
 ## [0.1.0] - 2026-10-13
 

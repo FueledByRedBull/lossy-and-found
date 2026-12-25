@@ -1,5 +1,10 @@
 use std::{
-    borrow::Cow, collections::BTreeMap, ffi::OsString, fs, path::Path, sync::Arc, time::Instant,
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -17,7 +22,10 @@ use crate::{
     config::PrimaryMetric,
     image_probe::{decode_image_with_limits, read_pam, read_y4m},
     memory,
-    scoring::{CpuRayonBackend, FULL_SIZE_METRIC_PIXELS, OriginalImage},
+    scoring::{
+        CpuRayonBackend, MetricTileRect, OriginalImage, aggregate_tile_scores, extract_tile_image,
+        extract_tile_rgba_image, extract_tiles_rgba_into,
+    },
 };
 
 fn optional_delta(left: Option<f32>, right: Option<f32>) -> f32 {
@@ -52,30 +60,21 @@ impl Optimizer {
         let result = (|| -> Result<QualityScore> {
             if ssim2_only {
                 let (alpha, alpha_edge) = if has_alpha {
-                    let orig_metric = bounded_metric_image(original);
-                    let dec_metric = bounded_metric_image(decoded);
-                    let alpha_sim = self.on_metric_pool(self.metric_threads, || {
-                        alpha_similarity(&orig_metric.to_rgba8(), &dec_metric.to_rgba8())
-                    })?;
-                    let edge = self.on_metric_pool(self.metric_threads, || {
-                        alpha_edge_similarity(original.full_rgba(), &decoded.to_rgba8())
-                    })?;
+                    let (alpha_sim, edge) = self.score_alpha_metrics(original, decoded)?;
                     (Some(alpha_sim), Some(edge))
                 } else {
                     (None, None)
                 };
                 let ssim2_score = if self.ssimulacra2_in_process {
                     self.score_ssimulacra2_auto(original, decoded, candidate)?
-                } else if let Some(original_path) = external_metric_original {
+                } else if let Some(original_paths) = external_metric_original {
                     let external_metric_start = Instant::now();
-                    let candidate_png =
-                        candidate_dir.join(format!("metric-candidate-{candidate_index}.png"));
-                    let _scratch = RemoveOnDrop(&candidate_png);
-                    write_metric_png(decoded, &candidate_png)?;
-                    let score = self.score_ssimulacra2(
-                        original_path,
-                        &candidate_png,
-                        u64::from(decoded.width()) * u64::from(decoded.height()),
+                    let score = self.score_ssimulacra2_external(
+                        original.metric_tiles(),
+                        original_paths,
+                        decoded,
+                        candidate_dir,
+                        candidate_index,
                     )?;
                     candidate.external_metric_ms =
                         Some(external_metric_start.elapsed().as_millis() as u64);
@@ -191,9 +190,7 @@ impl Optimizer {
             };
             if has_alpha {
                 // Same CPU check for every backend, so it cannot split their verdicts.
-                let edge = self.on_metric_pool(self.metric_threads, || {
-                    alpha_edge_similarity(original.full_rgba(), &decoded.to_rgba8())
-                })?;
+                let edge = self.score_alpha_edge(original, decoded)?;
                 quality.alpha_edge = Some(edge);
                 quality.overall = quality.overall.min(edge);
             }
@@ -237,29 +234,30 @@ impl Optimizer {
             if self.ssimulacra2_in_process
                 && self.scores_ssimulacra2(decoded.width(), decoded.height())
             {
-                let reference = original
-                    .ssimulacra2_reference()
+                let references = original
+                    .ssimulacra2_references()
                     .context("the SSIMULACRA2 reference was not prepared")?;
-                let score = self.score_ssimulacra2_in_process(reference, decoded)?;
+                let score = self.score_ssimulacra2_in_process(
+                    references,
+                    original.metric_tiles(),
+                    decoded,
+                )?;
                 candidate.score_backend = Some(ActualScoreBackend::Ssimulacra2Inprocess);
                 with_ssimulacra2(&mut quality, score);
             }
-            if let Some(original_path) = external_metric_original {
+            if let Some(original_paths) = external_metric_original {
                 let external_metric_start = Instant::now();
                 // SSIMULACRA2 needs at least an 8x8 image; smaller ones keep
                 // the built-in score.
                 let run_ssimulacra2 = !self.ssimulacra2_in_process
                     && self.scores_ssimulacra2(decoded.width(), decoded.height());
-                // The PNG is deleted once scored, whatever the outcome.
-                let candidate_png =
-                    candidate_dir.join(format!("metric-candidate-{candidate_index}.png"));
-                let _scratch = RemoveOnDrop(&candidate_png);
                 if run_ssimulacra2 {
-                    write_metric_png(decoded, &candidate_png)?;
-                    let score = self.score_ssimulacra2(
-                        original_path,
-                        &candidate_png,
-                        u64::from(decoded.width()) * u64::from(decoded.height()),
+                    let score = self.score_ssimulacra2_external(
+                        original.metric_tiles(),
+                        original_paths,
+                        decoded,
+                        candidate_dir,
+                        candidate_index,
                     )?;
                     with_ssimulacra2(&mut quality, score);
                 }
@@ -273,14 +271,74 @@ impl Optimizer {
             candidate.score_backend,
             Some(ActualScoreBackend::Gpu | ActualScoreBackend::CpuFallback { .. })
         ) {
-            candidate.bytes.source_upload_bytes = u64::from(original.width())
-                .checked_mul(u64::from(original.height()))
-                .and_then(|pixels| pixels.checked_mul(4));
-            candidate.bytes.candidate_upload_bytes = u64::from(decoded.width())
-                .checked_mul(u64::from(decoded.height()))
-                .and_then(|pixels| pixels.checked_mul(4));
+            let tiles = original.metric_tiles();
+            let upload_bytes = tiles.first().and_then(|t| {
+                u64::from(t.width)
+                    .checked_mul(u64::from(t.height))
+                    .and_then(|px| px.checked_mul(4))
+                    .and_then(|b| b.checked_mul(tiles.len() as u64))
+            });
+            candidate.bytes.source_upload_bytes = upload_bytes;
+            candidate.bytes.candidate_upload_bytes = upload_bytes;
         }
         result
+    }
+
+    /// Evaluates alpha fidelity and alpha-edge fidelity, bounded to the
+    /// independent tile plan on `> 16 MP` images so 200 MP alpha images never
+    /// allocate full-frame RGBA scratch copies or suffer cross-tile seams.
+    pub(super) fn score_alpha_metrics(
+        &self,
+        original: &OriginalImage,
+        decoded: &image::DynamicImage,
+    ) -> Result<(f32, f32)> {
+        let tiles = original.metric_tiles();
+        if tiles.len() <= 1 {
+            let orig_rgba = original.full_rgba();
+            let dec_rgba = decoded.to_rgba8();
+            let alpha_sim = self.on_metric_pool(self.metric_threads, || {
+                alpha_similarity(orig_rgba, &dec_rgba)
+            })?;
+            let edge = self.on_metric_pool(self.metric_threads, || {
+                alpha_edge_similarity(orig_rgba, &dec_rgba)
+            })?;
+            return Ok((alpha_sim, edge));
+        }
+        self.on_metric_pool(self.metric_threads, || {
+            let mut min_alpha = 100.0_f32;
+            let mut min_edge = 100.0_f32;
+            for &rect in tiles {
+                let orig_tile = extract_tile_rgba_image(original, rect);
+                let dec_tile = extract_tile_rgba_image(decoded, rect);
+                min_alpha = min_alpha.min(alpha_similarity(&orig_tile, &dec_tile));
+                min_edge = min_edge.min(alpha_edge_similarity(&orig_tile, &dec_tile));
+            }
+            (min_alpha, min_edge)
+        })
+    }
+
+    fn score_alpha_edge(
+        &self,
+        original: &OriginalImage,
+        decoded: &image::DynamicImage,
+    ) -> Result<f32> {
+        let tiles = original.metric_tiles();
+        if tiles.len() <= 1 {
+            let orig_rgba = original.full_rgba();
+            let dec_rgba = decoded.to_rgba8();
+            return self.on_metric_pool(self.metric_threads, || {
+                alpha_edge_similarity(orig_rgba, &dec_rgba)
+            });
+        }
+        self.on_metric_pool(self.metric_threads, || {
+            let mut min_edge = 100.0_f32;
+            for &rect in tiles {
+                let orig_tile = extract_tile_rgba_image(original, rect);
+                let dec_tile = extract_tile_rgba_image(decoded, rect);
+                min_edge = min_edge.min(alpha_edge_similarity(&orig_tile, &dec_tile));
+            }
+            min_edge
+        })
     }
 
     /// Runs a leaf of metric work, which may use Rayon, on the metric threads
@@ -473,12 +531,52 @@ impl Optimizer {
         run_score_tool(tool, original_path, candidate_path, timeout, "SSIMULACRA2")
     }
 
+    fn score_ssimulacra2_external(
+        &self,
+        tiles: &[MetricTileRect],
+        original_paths: &[PathBuf],
+        decoded: &image::DynamicImage,
+        candidate_dir: &Path,
+        candidate_index: usize,
+    ) -> Result<f32> {
+        anyhow::ensure!(
+            tiles.len() == original_paths.len() && !tiles.is_empty(),
+            "external SSIMULACRA2 tile path mismatch: {} paths for {} tiles",
+            original_paths.len(),
+            tiles.len()
+        );
+        if tiles.len() == 1 {
+            let candidate_png =
+                candidate_dir.join(format!("metric-candidate-{candidate_index}.png"));
+            let _scratch = RemoveOnDrop(&candidate_png);
+            write_metric_png(decoded, &candidate_png)?;
+            return self.score_ssimulacra2(
+                &original_paths[0],
+                &candidate_png,
+                u64::from(decoded.width()) * u64::from(decoded.height()),
+            );
+        }
+        let mut scores = Vec::with_capacity(tiles.len());
+        for (idx, (&rect, original_path)) in tiles.iter().zip(original_paths.iter()).enumerate() {
+            let candidate_png =
+                candidate_dir.join(format!("metric-candidate-{candidate_index}-t{idx}.png"));
+            let _scratch = RemoveOnDrop(&candidate_png);
+            let tile = extract_tile_image(decoded, rect);
+            write_metric_png(&tile, &candidate_png)?;
+            let tile_pixels = u64::from(rect.width) * u64::from(rect.height);
+            let score = self.score_ssimulacra2(original_path, &candidate_png, tile_pixels)?;
+            scores.push(f64::from(score));
+        }
+        Ok(aggregate_tile_scores(&scores) as f32)
+    }
+
     fn score_ssimulacra2_auto(
         &self,
         original: &OriginalImage,
         decoded: &image::DynamicImage,
         candidate: &mut CandidateReport,
     ) -> Result<f32> {
+        let tiles = original.metric_tiles();
         let is_16bit_candidate =
             decoded.color().bytes_per_pixel() > decoded.color().channel_count();
         if (!is_16bit_candidate || self.config.gpu.required)
@@ -494,21 +592,33 @@ impl Optimizer {
                     memory::gpu_metric_bytes(metric_px),
                     Some(Instant::now() + self.config.candidate_timeout_for_pixels(pixels)),
                 )?;
-                let metric = bounded_metric_image(decoded);
-                let dims = metric.dimensions();
-                if let image::DynamicImage::ImageRgba8(img) = metric.as_ref() {
-                    let _unit = work(1)?;
-                    gpu.score_ssim2_with_reference_rgba(gpu_ref, img.as_raw(), dims, 0)
+                if tiles.len() == 1 {
+                    let dims = decoded.dimensions();
+                    if let image::DynamicImage::ImageRgba8(img) = decoded {
+                        let _unit = work(1)?;
+                        gpu.score_ssim2_with_reference_rgba(gpu_ref, img.as_raw(), dims, 0)
+                    } else {
+                        let pack_start = Instant::now();
+                        let mut pack_buf = gpu_ref.take_pack_buf();
+                        let packed = self.on_metric_pool(self.metric_threads, || {
+                            crate::scoring::pack_ssim2_rgba(decoded, &mut pack_buf);
+                        });
+                        packed?;
+                        let pack_ms = pack_start.elapsed().as_millis() as u64;
+                        let _unit = work(1)?;
+                        gpu.score_ssim2_with_reference_rgba(gpu_ref, &pack_buf, dims, pack_ms)
+                    }
                 } else {
+                    let tile_dims = (tiles[0].width, tiles[0].height);
                     let pack_start = Instant::now();
                     let mut pack_buf = gpu_ref.take_pack_buf();
                     let packed = self.on_metric_pool(self.metric_threads, || {
-                        crate::scoring::pack_ssim2_rgba(&metric, &mut pack_buf);
+                        extract_tiles_rgba_into(decoded, tiles, &mut pack_buf);
                     });
                     packed?;
                     let pack_ms = pack_start.elapsed().as_millis() as u64;
                     let _unit = work(1)?;
-                    gpu.score_ssim2_with_reference_rgba(gpu_ref, &pack_buf, dims, pack_ms)
+                    gpu.score_ssim2_tiles_rgba(gpu_ref, &pack_buf, tile_dims, tiles.len(), pack_ms)
                 }
             };
             match scored {
@@ -538,45 +648,49 @@ impl Optimizer {
                         .warnings
                         .push(format!("CPU scoring fallback: {reason}"));
                     candidate.score_backend = Some(ActualScoreBackend::CpuFallback { reason });
-                    let cpu_ref = if let Some(existing) = original.ssimulacra2_reference() {
+                    let cpu_refs = if let Some(existing) = original.ssimulacra2_references() {
                         existing
                     } else {
                         let _reserved = self.reserve_in_process_metric(original)?;
                         let built = self.on_metric_pool(self.metric_threads, || {
-                            inprocess::build_reference(original)
+                            inprocess::build_tile_references(original, tiles)
                         })??;
-                        original.set_ssimulacra2_reference(built);
+                        original.set_ssimulacra2_references(built);
                         original
-                            .ssimulacra2_reference()
+                            .ssimulacra2_references()
                             .context("CPU SSIMULACRA2 reference missing after build")?
                     };
-                    return self.score_ssimulacra2_in_process(cpu_ref, decoded);
+                    return self.score_ssimulacra2_in_process(cpu_refs, tiles, decoded);
                 }
             }
         }
-        let reference = if let Some(existing) = original.ssimulacra2_reference() {
+        let references = if let Some(existing) = original.ssimulacra2_references() {
             existing
         } else {
             let _reserved = self.reserve_in_process_metric(original)?;
-            let built =
-                self.on_metric_pool(self.metric_threads, || inprocess::build_reference(original))??;
-            original.set_ssimulacra2_reference(built);
+            let built = self.on_metric_pool(self.metric_threads, || {
+                inprocess::build_tile_references(original, tiles)
+            })??;
+            original.set_ssimulacra2_references(built);
             original
-                .ssimulacra2_reference()
+                .ssimulacra2_references()
                 .context("the SSIMULACRA2 reference was not prepared")?
         };
-        let score = self.score_ssimulacra2_in_process(reference, decoded)?;
+        let score = self.score_ssimulacra2_in_process(references, tiles, decoded)?;
         candidate.score_backend = Some(ActualScoreBackend::Ssimulacra2Inprocess);
         Ok(score)
     }
 
     fn score_ssimulacra2_in_process(
         &self,
-        reference: &Ssimulacra2Reference,
+        references: &[Ssimulacra2Reference],
+        tiles: &[MetricTileRect],
         decoded: &image::DynamicImage,
     ) -> Result<f32> {
         let _reserved = self.reserve_in_process_metric(decoded)?;
-        self.on_metric_pool(self.metric_threads, || inprocess::score(reference, decoded))?
+        self.on_metric_pool(self.metric_threads, || {
+            inprocess::score_tiles(references, tiles, decoded)
+        })?
     }
 
     /// Memory for scoring `image` in this process, from the share the external
@@ -596,6 +710,7 @@ impl Optimizer {
         original: &OriginalImage,
         has_alpha: bool,
     ) -> Result<()> {
+        let tiles = original.metric_tiles();
         if let Some(gpu) = self.compute.as_ref().as_gpu() {
             let prepared = {
                 let pixels = u64::from(original.width()) * u64::from(original.height());
@@ -604,24 +719,33 @@ impl Optimizer {
                     memory::gpu_metric_bytes(metric_px),
                     Some(Instant::now() + self.config.candidate_timeout_for_pixels(pixels)),
                 )?;
-                let metric = bounded_metric_image(original);
-                let (w, h) = metric.dimensions();
-                let color = metric.color();
+                let tile_w = tiles[0].width;
+                let tile_h = tiles[0].height;
+                let color = original.color();
                 let supported_8bit = color.bytes_per_pixel() == color.channel_count();
-                if w < 8 || h < 8 || !supported_8bit {
+                if tile_w < 8 || tile_h < 8 || !supported_8bit {
                     Err(anyhow!(
-                        "GPU SSIMULACRA2 unsupported image ({w}x{h}, {color:?})"
+                        "GPU SSIMULACRA2 unsupported image ({tile_w}x{tile_h}, {color:?})"
                     ))
-                } else if let image::DynamicImage::ImageRgba8(img) = metric.as_ref() {
-                    let _unit = work(1)?;
-                    gpu.prepare_ssim2_reference_rgba(img.as_raw(), w, h, has_alpha)
+                } else if tiles.len() == 1 {
+                    if let image::DynamicImage::ImageRgba8(img) = &**original {
+                        let _unit = work(1)?;
+                        gpu.prepare_ssim2_reference_rgba(img.as_raw(), tile_w, tile_h, has_alpha)
+                    } else {
+                        let mut pack_buf = Vec::new();
+                        self.on_metric_pool(self.metric_threads, || {
+                            crate::scoring::pack_ssim2_rgba(original, &mut pack_buf);
+                        })?;
+                        let _unit = work(1)?;
+                        gpu.prepare_ssim2_reference_rgba(&pack_buf, tile_w, tile_h, has_alpha)
+                    }
                 } else {
                     let mut pack_buf = Vec::new();
                     self.on_metric_pool(self.metric_threads, || {
-                        crate::scoring::pack_ssim2_rgba(&metric, &mut pack_buf);
+                        extract_tiles_rgba_into(original, tiles, &mut pack_buf);
                     })?;
                     let _unit = work(1)?;
-                    gpu.prepare_ssim2_reference_rgba(&pack_buf, w, h, has_alpha)
+                    gpu.prepare_ssim2_tiles_rgba(&pack_buf, tile_w, tile_h, tiles.len(), has_alpha)
                 }
             };
             match prepared {
@@ -640,9 +764,10 @@ impl Optimizer {
             }
         }
         let _reserved = self.reserve_in_process_metric(original)?;
-        let reference =
-            self.on_metric_pool(self.metric_threads, || inprocess::build_reference(original))??;
-        original.set_ssimulacra2_reference(reference);
+        let references = self.on_metric_pool(self.metric_threads, || {
+            inprocess::build_tile_references(original, tiles)
+        })??;
+        original.set_ssimulacra2_references(references);
         Ok(())
     }
 }
@@ -692,74 +817,29 @@ impl Drop for RemoveOnDrop<'_> {
 
 pub(super) fn write_metric_png(image: &image::DynamicImage, path: &Path) -> Result<()> {
     let _unit = work(1)?;
-    let metric = bounded_metric_image(image);
-    write_fast_png(&metric, path, &MetadataPayload::default())
+    write_fast_png(image, path, &MetadataPayload::default())
         .with_context(|| format!("writing metric PNG {}", path.display()))
 }
 
-/// Image handed to the external metrics. Scoring a reduced copy of a large
-/// image hides compression damage that is plain at full size, so large images
-/// are scored on a mosaic of full-resolution samples from a regular grid.
-// A fixed 3x3 grid of 1024 px tiles. Sampling by detail, or more tiles, would
-// help if large images with small busy regions are scored too kindly.
-pub(super) fn bounded_metric_image(image: &image::DynamicImage) -> Cow<'_, image::DynamicImage> {
-    const GRID: u32 = 3;
-    const TILE: u32 = 1024;
-    let (width, height) = image.dimensions();
-    if width as u64 * height as u64 <= FULL_SIZE_METRIC_PIXELS {
-        return Cow::Borrowed(image);
+/// Writes one uncompressed PNG for a `<= 16 MP` image, or independent tile PNGs
+/// for `> 16 MP` images so the external `ssimulacra2` tool never sees tile seams.
+pub(super) fn write_metric_tile_pngs(
+    image: &image::DynamicImage,
+    tiles: &[MetricTileRect],
+    dir: &Path,
+    prefix: &str,
+) -> Result<Vec<PathBuf>> {
+    if tiles.len() <= 1 {
+        let path = dir.join(format!("{prefix}.png"));
+        write_metric_png(image, &path)?;
+        return Ok(vec![path]);
     }
-    let (cell_width, cell_height) = (width / GRID, height / GRID);
-    let (tile_width, tile_height) = (TILE.min(cell_width), TILE.min(cell_height));
-    if let image::DynamicImage::ImageRgb8(rgb) = image {
-        let out_w = tile_width * GRID;
-        let out_h = tile_height * GRID;
-        let mut mosaic = vec![0_u8; out_w as usize * out_h as usize * 3];
-        let src_raw = rgb.as_raw();
-        let src_stride = width as usize * 3;
-        let dst_stride = out_w as usize * 3;
-        let copy_len = tile_width as usize * 3;
-        for row in 0..GRID {
-            for column in 0..GRID {
-                let src_x = (cell_width * column + (cell_width - tile_width) / 2) as usize * 3;
-                let src_y = (cell_height * row + (cell_height - tile_height) / 2) as usize;
-                let dst_x = (tile_width * column) as usize * 3;
-                let dst_y = (tile_height * row) as usize;
-                for dy in 0..tile_height as usize {
-                    let s = (src_y + dy) * src_stride + src_x;
-                    let d = (dst_y + dy) * dst_stride + dst_x;
-                    mosaic[d..d + copy_len].copy_from_slice(&src_raw[s..s + copy_len]);
-                }
-            }
-        }
-        return Cow::Owned(image::DynamicImage::ImageRgb8(
-            image::RgbImage::from_raw(out_w, out_h, mosaic)
-                .expect("mosaic RGB buffer matches its dimensions"),
-        ));
+    let mut paths = Vec::with_capacity(tiles.len());
+    for (idx, &rect) in tiles.iter().enumerate() {
+        let path = dir.join(format!("{prefix}-t{idx}.png"));
+        let tile = extract_tile_image(image, rect);
+        write_metric_png(&tile, &path)?;
+        paths.push(path);
     }
-    let mut mosaic = image::RgbaImage::new(tile_width * GRID, tile_height * GRID);
-    for row in 0..GRID {
-        for column in 0..GRID {
-            // The tile sits in the middle of its grid cell.
-            let tile = image
-                .crop_imm(
-                    cell_width * column + (cell_width - tile_width) / 2,
-                    cell_height * row + (cell_height - tile_height) / 2,
-                    tile_width,
-                    tile_height,
-                )
-                .to_rgba8();
-            image::imageops::replace(
-                &mut mosaic,
-                &tile,
-                i64::from(tile_width * column),
-                i64::from(tile_height * row),
-            );
-        }
-    }
-    Cow::Owned(if image.color().has_alpha() {
-        image::DynamicImage::ImageRgba8(mosaic)
-    } else {
-        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(mosaic).to_rgb8())
-    })
+    Ok(paths)
 }

@@ -1,25 +1,25 @@
 //! SSIMULACRA2 computed in this process, against a reference kept for the life
-//! of an image, on the pixels the external tool reads from the metric PNG.
-
-use std::borrow::Cow;
+//! of an image, on the same full-frame or independent tile layout that GPU and
+//! external SSIMULACRA2 evaluate.
 
 use anyhow::{Context, Result, anyhow};
 use fast_ssim2::{PixelDescriptor, PixelSlice, Ssimulacra2Reference};
 use image::{DynamicImage, GenericImageView};
+use rayon::prelude::*;
 
-use super::score::bounded_metric_image;
+use crate::scoring::{MetricTileRect, aggregate_tile_scores, extract_tile_image};
 
 /// Names the scorer in the quality-cache signature. The version is the one
 /// pinned in the workspace manifest; change them together.
 pub(super) const SIGNATURE: &str = "inprocess-fast-ssim2-0.9.0";
 
-/// The samples of an image as the metric PNG would hold them: 8 or 16 bits a
-/// channel, with an alpha channel when the image has one.
+/// The samples of one image or tile as the metric PNG would hold them: 8 or 16
+/// bits a channel, with an alpha channel when the image has one.
 ///
 /// Borrows the pixel buffer directly when the image is already `Rgb8` or
 /// `Rgba8`, avoiding a full-frame clone per scored candidate.
 struct MetricPixels<'a> {
-    source: Cow<'a, DynamicImage>,
+    source: &'a DynamicImage,
     converted: Option<Vec<u8>>,
     width: u32,
     height: u32,
@@ -29,9 +29,8 @@ struct MetricPixels<'a> {
 
 impl<'a> MetricPixels<'a> {
     fn new(image: &'a DynamicImage) -> Self {
-        let source = bounded_metric_image(image);
-        let (width, height) = source.dimensions();
-        let (converted, bytes_per_pixel, descriptor) = match source.as_ref() {
+        let (width, height) = image.dimensions();
+        let (converted, bytes_per_pixel, descriptor) = match image {
             DynamicImage::ImageRgb8(_) => (None, 3, PixelDescriptor::RGB8_SRGB),
             DynamicImage::ImageRgba8(_) => (None, 4, PixelDescriptor::RGBA8_SRGB),
             other => {
@@ -65,7 +64,7 @@ impl<'a> MetricPixels<'a> {
             }
         };
         Self {
-            source,
+            source: image,
             converted,
             width,
             height,
@@ -78,7 +77,7 @@ impl<'a> MetricPixels<'a> {
         if let Some(buf) = &self.converted {
             return buf.as_slice();
         }
-        match self.source.as_ref() {
+        match self.source {
             DynamicImage::ImageRgb8(img) => img.as_raw(),
             DynamicImage::ImageRgba8(img) => img.as_raw(),
             _ => unreachable!("converted buffer is set for non-RGB8/RGBA8 images"),
@@ -109,11 +108,59 @@ pub(super) fn score(reference: &Ssimulacra2Reference, candidate: &DynamicImage) 
         .context("scoring with SSIMULACRA2")
 }
 
+/// Builds one reference for `<= 16 MP` images (zero-copy borrow) or one
+/// independent reference per tile for `> 16 MP` images (zero cross-tile seams).
+pub(super) fn build_tile_references(
+    original: &DynamicImage,
+    tiles: &[MetricTileRect],
+) -> Result<Vec<Ssimulacra2Reference>> {
+    if tiles.len() <= 1 {
+        return Ok(vec![build_reference(original)?]);
+    }
+    tiles
+        .par_iter()
+        .map(|&rect| {
+            let tile = extract_tile_image(original, rect);
+            build_reference(&tile)
+        })
+        .collect()
+}
+
+/// Scores `candidate` independently on each tile against `references` and
+/// aggregates with [`aggregate_tile_scores`] (exact parity with GPU & external).
+pub(super) fn score_tiles(
+    references: &[Ssimulacra2Reference],
+    tiles: &[MetricTileRect],
+    candidate: &DynamicImage,
+) -> Result<f32> {
+    anyhow::ensure!(
+        references.len() == tiles.len() && !tiles.is_empty(),
+        "SSIMULACRA2 tile reference mismatch: {} refs for {} tiles",
+        references.len(),
+        tiles.len()
+    );
+    if tiles.len() == 1 {
+        return score(&references[0], candidate);
+    }
+    let tile_scores: Result<Vec<f64>> = references
+        .par_iter()
+        .zip(tiles.par_iter())
+        .map(|(reference, &rect)| {
+            let tile = extract_tile_image(candidate, rect);
+            reference
+                .compare(&MetricPixels::new(&tile).slice()?)
+                .context("scoring tile with SSIMULACRA2")
+        })
+        .collect();
+    Ok(aggregate_tile_scores(&tile_scores?) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use image::{Luma, Rgb, Rgba};
 
     use super::*;
+    use crate::scoring::select_metric_tiles;
 
     #[test]
     fn the_metric_pixels_keep_the_layout_the_metric_png_would_have() {
@@ -130,10 +177,10 @@ mod tests {
     }
 
     #[test]
-    fn a_large_image_is_scored_on_the_mosaic_the_external_tool_gets() {
+    fn a_large_image_builds_nine_independent_tiles_instead_of_stitched_mosaic() {
         let large = DynamicImage::ImageRgb8(image::RgbImage::new(5000, 4000));
-        let pixels = MetricPixels::new(&large);
-        assert_eq!((pixels.width, pixels.height), (3072, 3072));
-        assert_eq!(pixels.bytes_per_pixel, 3);
+        let tiles = select_metric_tiles(&large);
+        assert_eq!(tiles.len(), 9);
+        assert!(tiles.iter().all(|t| t.width == 1024 && t.height == 1024));
     }
 }

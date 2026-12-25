@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::AtomicU64,
     time::Instant,
 };
@@ -49,7 +49,7 @@ pub(super) struct SearchContext<'a> {
     pub(super) candidate_dir: &'a Path,
     pub(super) policy: &'a DecisionPolicy,
     pub(super) cache_source_hash: Option<&'a str>,
-    pub(super) external_metric_original: Option<&'a Path>,
+    pub(super) external_metric_original: Option<&'a [PathBuf]>,
 }
 
 impl<'a> SearchContext<'a> {
